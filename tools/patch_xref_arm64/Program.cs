@@ -141,9 +141,10 @@ class Program
         foreach (var t in common.GetTypes()) { var _ = t.Name; }
 
         common.Write(commonPath);
-        Console.WriteLine("[R138] ✓ ARM64 xref 真修已写入 " + commonPath);
-        Console.WriteLine("[R138]   JumpTargets -> (IsArm64 || LooksArm64(code)) ? ScanArm64 : JumpTargetsX86（PC 零变化）");
-        Console.WriteLine("[R138]   ScanArm64: 纯托管 ARM64 b/bl/cbz/tbz/br/blr/ret 解码(对齐官方,无寄存器模拟/无 ReadIntPtr),恒返回 >=1 目标");
+        Console.WriteLine("[R144] ✓ ARM64 xref 真修已写入 " + commonPath);
+        Console.WriteLine("[R144]   JumpTargets -> (IsArm64 || LooksArm64(code)) ? ScanArm64 : JumpTargetsX86（PC 零变化）");
+        Console.WriteLine("[R144]   ScanArm64: ARM64 b/bl/cbz/tbz/br/blr/ret 解码 + NOP/BRK/UDF padding 终止(对齐官方 Int3) + target 范围/对齐/去重校验;");
+        Console.WriteLine("[R144]             窗口 256B, 根治 R138 跨函数边界读数据区野 target(found=16/重复/跨段) 导致的 dual-map 写野页 SIGBUS; 恒 >=1 目标");
         return 0;
     }
 

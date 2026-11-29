@@ -605,13 +605,13 @@ if command -v dotnet >/dev/null 2>&1; then
   D136_HELPER_PROJ="$ROOT/../../tools/arm64_xref_helper/arm64_xref_helper.csproj"
   IIC136="${BEPINEX_CORE_DIR:-}/Il2CppInterop.Common.dll"
   if [ -f "$D136_PROJ" ] && [ -f "$D136_HELPER_PROJ" ] && [ -f "$IIC136" ]; then
-    echo "   [R138] 编译 ARM64 xref helper（纯托管，无原生依赖）..."
+    echo "   [R144] 编译 ARM64 xref helper（纯托管，padding 终止+target 校验，无原生依赖）..."
     dotnet build "$D136_HELPER_PROJ" -c Release >/dev/null ||       { echo "   [R138] ✗ helper 编译失败，拒绝产出" >&2; exit 1; }
     D136_HELPER_DLL="$ROOT/../../tools/arm64_xref_helper/bin/Release/net6.0/NebulaArm64Xref.dll"
     if [ ! -f "$D136_HELPER_DLL" ]; then
       echo "   [R138] ✗ helper DLL 未产出，拒绝产出" >&2; exit 1
     fi
-    echo "   [R138] JumpTargets ARM64 真修（Iced x86 -> 纯托管 ARM64 解码，0降级，幂等）..."
+    echo "   [R144] JumpTargets ARM64 真修（padding 终止+窗口 256B+target 校验/去重，0降级，幂等）..."
     dotnet run --project "$D136_PROJ" -c Release -- "$IIC136" "$D136_HELPER_DLL" ||       { echo "   [R138] ✗ ARM64 xref 补丁失败/自检不过，拒绝产出" >&2; exit 1; }
   else
     echo "   [R138] ✗ 找不到 $D136_PROJ / $D136_HELPER_PROJ / $IIC136，拒绝产出" >&2; exit 1
