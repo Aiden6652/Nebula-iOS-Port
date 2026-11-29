@@ -631,28 +631,24 @@ if command -v dotnet >/dev/null 2>&1; then
     echo "   [R138] ✗ 找不到 $D136_PROJ / $D136_HELPER_PROJ / $IIC136，拒绝产出" >&2; exit 1
   fi
 
-  # [R142] 0降级真修：Execute 阶段 ClassInit substitute 类型不匹配根治。
-  #   证据链(反编译 Il2CppInterop.Runtime.dll v1.5.3 + R141 真机栈):
-  #     1) 日志 "Class::Init signatures have been exhausted, using a substitute!" -> FindClassInit 走 substitute；
-  #     2) 反编译 <FindClassInit>g__GetClassInitSubstitute: 首选 TryGetIl2CppExport("mono_class_instance_size")；
-  #     3) 崩溃栈符号 = mono_class_instance_size, ldrsw 读 class+0x288 SIGSEGV
-  #        (栈 Execute反射 -> ves_icall_InternalInvoke -> RegisterTypeInIl2Cpp -> ClassInit.Invoke(baseClass))。
-  #   根因: d_ClassInit 签名 void(Il2CppClass*)，但 mono_class_instance_size 是 Mono API 期望 MonoClass*。
-  #         PC x64 上 0x288 偏移碰巧落可读区; iOS ARM64 上 Il2CppClass 布局不同 -> 0x288 落不可读区 -> SIGSEGV。
-  #         这是跨 iOS/ARM64 的类布局不兼容, 不是野指针/JIT/AOT 问题。
-  #   修法(0降级·跨版本/设备/iOS): substitute 首选换成 il2cpp_class_has_references
-  #        (标准 il2cpp 导出, 参数就是 Il2CppClass*, 读 class 前部 bool 字段无副作用);
-  #        仅交换 3 候选优先级, 完整 fallback 链保留(含原 mono_class_instance_size 兜底);
-  #        PC/Win 签名扫描成功根本不走 substitute -> 零行为变化。按导出名选, 不依赖地址。
+  # [R143] 0降级真修：ClassInit substitute 三候选全换 il2cpp 核心 API。
+  #   证据链(反编译 Il2CppInterop.Runtime.dll v1.5.3 + R141/R142 真机栈):
+  #     1) FindClassInit 两条签名都是 x86(x????xxxxx), ARM64 必然扫描失败 -> substitute(上游 ARM64 空缺)。
+  #     2) 原候选 mono_class_instance_size/mono_class_setup_vtable 是 Mono API 期望 MonoClass*;
+  #        d_ClassInit 签名 void(Il2CppClass*), iOS ARM64 布局不同 -> 越界 SIGSEGV(R141 栈顶=mono_class_instance_size)。
+  #     3) R142 只换首选 il2cpp_class_has_references, AU UnityFramework 未必导出 -> fallback 回 mono 函数 -> R142 真机栈顶全是错位 mono 符号, 仍崩。
+  #   修法(0降级·跨版本/设备/iOS): 三候选全换成 il2cpp 核心 API il2cpp_class_get_name/get_flags/is_abstract
+  #        (参数都是 Il2CppClass*、只读 class 前部、无副作用、Unity 全版本必导出), 彻底移除类型不匹配的 mono_* 候选。
+  #        PC/Win 签名扫描成功不走 substitute -> 零行为变化。
   #   幂等 + 命中校验 + 原子写回。必须在 blob 打包前写回 Runtime.dll。
-  D142_PROJ="$ROOT/../../tools/patch_classinit_substitute/patch_classinit_substitute.csproj"
-  IIR142="${BEPINEX_CORE_DIR:-}/Il2CppInterop.Runtime.dll"
-  if [ -f "$D142_PROJ" ] && [ -f "$IIR142" ]; then
-    echo "   [R142] ClassInit substitute 真修（il2cpp_class_has_references 优先，0降级，幂等）..."
-    dotnet run --project "$D142_PROJ" -c Release -- "$IIR142" || \
-      { echo "   [R142] ✗ substitute 真修失败/校验不过，拒绝产出" >&2; exit 1; }
+  D143_PROJ="$ROOT/../../tools/patch_classinit_getname/patch_classinit_getname.csproj"
+  IIR143="${BEPINEX_CORE_DIR:-}/Il2CppInterop.Runtime.dll"
+  if [ -f "$D143_PROJ" ] && [ -f "$IIR143" ]; then
+    echo "   [R143] ClassInit substitute 真修（三候选 get_name/get_flags/is_abstract，0降级，幂等）..."
+    dotnet run --project "$D143_PROJ" -c Release -- "$IIR143" || \
+      { echo "   [R143] ✗ substitute 真修失败/校验不过，拒绝产出" >&2; exit 1; }
   else
-    echo "   [R142] ✗ 找不到 $D142_PROJ 或 $IIR142，拒绝产出" >&2; exit 1
+    echo "   [R143] ✗ 找不到 $D143_PROJ 或 $IIR143，拒绝产出" >&2; exit 1
   fi
 else
   echo "   [R134/R135/R136] ✗ 缺 dotnet，无法真修，拒绝产出" >&2; exit 1
