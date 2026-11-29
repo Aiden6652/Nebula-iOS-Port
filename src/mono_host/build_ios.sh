@@ -630,6 +630,27 @@ if command -v dotnet >/dev/null 2>&1; then
   else
     echo "   [R138] ✗ 找不到 $D136_PROJ / $D136_HELPER_PROJ / $IIC136，拒绝产出" >&2; exit 1
   fi
+
+  # [R140] INJ-DIAG 零行为改变诊断插桩：定位 Execute 阶段 mono_class_instance_size 野 class 根因。
+  #   真机 R138：Setup 五 hook 全跑完、PatchAll seq=160、[R134-CLOSED] NONZERO，但 Execute 阶段
+  #     SIGSEGV @ mono_class_instance_size（栈 ves_icall_InternalInvoke→反射→野 class）。
+  #   反编译定位崩点 = ClassInjectorBase::GetInjectedData(IntPtr obj) 里
+  #     Wrap(il2cpp_object_get_class(obj)).get_InstanceSize() 读野 class。
+  #   本诊断仅在 3 处插入栈中立 Console.WriteLine（BepInEx 重定向到日志），不改参数/返回/栈：
+  #     A) GetInjectedData 入口 obj 指针值
+  #     B) il2cpp_object_get_class 返回 class 指针值（崩点直接输入）
+  #     C) RegisterTypeInIl2Cpp(Type,options) 入口 正在注入的 type.FullName
+  #   真机读法：崩前最后一组 obj=/class= 指针 + RegisterType= 类名 → 锁定野 class 来源与注入类。
+  #   本地验证：栈中立自检、2221 方法体 0 坏、崩点 get_InstanceSize 保留、幂等。
+  D140_PROJ="$ROOT/../../tools/patch_injector_diag/patch_injector_diag.csproj"
+  IIR140="${BEPINEX_CORE_DIR:-}/Il2CppInterop.Runtime.dll"
+  if [ -f "$D140_PROJ" ] && [ -f "$IIR140" ]; then
+    echo "   [R140] INJ-DIAG 注入链打点（obj/class/注入类名，零行为改变，幂等）..."
+    dotnet run --project "$D140_PROJ" -c Release -- "$IIR140" || \
+      { echo "   [R140] ✗ 诊断插桩失败/栈中立校验不过，拒绝产出" >&2; exit 1; }
+  else
+    echo "   [R140] ✗ 找不到 $D140_PROJ 或 $IIR140，拒绝产出" >&2; exit 1
+  fi
 else
   echo "   [R134/R135/R136] ✗ 缺 dotnet，无法真修，拒绝产出" >&2; exit 1
 fi
