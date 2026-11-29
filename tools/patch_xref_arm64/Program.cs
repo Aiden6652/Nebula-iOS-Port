@@ -76,8 +76,26 @@ class Program
         var hLooks = hType.Methods.FirstOrDefault(m => m.Name == "LooksArm64" && m.Parameters.Count == 1);
         if (hScan == null || hIsArm == null || hLooks == null) { Console.Error.WriteLine("[R138] x helper 缺 Scan/IsArm64/LooksArm64"); return 3; }
 
-        // 1) 克隆 Scan -> ScanArm64(IntPtr,bool) -> IntPtr[]
-        var scanArm = CloneMethodBody(common, hScan, "ScanArm64");
+        // [R145 真修] Scan 体内调用了 helper 类型的 private static 方法（signExtendImm26 /
+        //   addTarget）。R144 只克隆 Scan/IsArm64/LooksArm64 三个 public 方法，克隆出的
+        //   ScanArm64 里这些 call 仍指向外部 NebulaArm64Xref.dll —— 该 DLL 不随包部署，
+        //   真机执行到 B/BL 即 FileNotFoundException → 被 Scan 的 catch{} 吞 → n=0 →
+        //   永远回退 code 本身 → 所有 ARM64 hook target 错。本地运行时反射测试实测复现
+        //   （喂 BL+RET 却返回 buf+0）。修法：把 helper 内被 Scan 依赖的私有方法一并克隆进
+        //   目标类型（改名加 _arm64 后缀防冲突），并在克隆 Scan 时把 call 重定向到克隆体。
+        var remap = new Dictionary<MethodReference, MethodReference>();
+        var privateDeps = new[] { "signExtendImm26", "addTarget" };
+        foreach (var depName in privateDeps)
+        {
+            var dep = hType.Methods.FirstOrDefault(m => m.Name == depName && m.IsStatic);
+            if (dep == null) { Console.Error.WriteLine("[R145] x helper 缺私有依赖方法 " + depName); return 3; }
+            var depClone = CloneMethodBody(common, dep, depName + "_arm64", remap);
+            tgtType.Methods.Add(depClone);
+            remap[dep] = depClone;
+        }
+
+        // 1) 克隆 Scan -> ScanArm64(IntPtr,bool) -> IntPtr[]（call 经 remap 重定向到克隆体）
+        var scanArm = CloneMethodBody(common, hScan, "ScanArm64", remap);
         tgtType.Methods.Add(scanArm);
 
         // 2) 克隆 IsArm64 -> IsArm64() -> bool
@@ -141,10 +159,11 @@ class Program
         foreach (var t in common.GetTypes()) { var _ = t.Name; }
 
         common.Write(commonPath);
-        Console.WriteLine("[R144] ✓ ARM64 xref 真修已写入 " + commonPath);
-        Console.WriteLine("[R144]   JumpTargets -> (IsArm64 || LooksArm64(code)) ? ScanArm64 : JumpTargetsX86（PC 零变化）");
-        Console.WriteLine("[R144]   ScanArm64: ARM64 b/bl/cbz/tbz/br/blr/ret 解码 + NOP/BRK/UDF padding 终止(对齐官方 Int3) + target 范围/对齐/去重校验;");
-        Console.WriteLine("[R144]             窗口 256B, 根治 R138 跨函数边界读数据区野 target(found=16/重复/跨段) 导致的 dual-map 写野页 SIGBUS; 恒 >=1 目标");
+        Console.WriteLine("[R145] ✓ ARM64 xref 真修已写入 " + commonPath);
+        Console.WriteLine("[R145]   JumpTargets -> (IsArm64 || LooksArm64(code)) ? ScanArm64 : JumpTargetsX86（PC 零变化）");
+        Console.WriteLine("[R145]   ScanArm64: ARM64 b/bl/cbz/tbz/br/blr/ret 解码 + NOP/BRK/UDF padding 终止(对齐官方 Int3) + target 范围/对齐/去重校验;");
+        Console.WriteLine("[R145]             窗口 256B, 根治 R138 跨函数边界读数据区野 target(found=16/重复/跨段) 导致的 dual-map 写野页 SIGBUS; 恒 >=1 目标");
+        Console.WriteLine("[R145]   self-contained: signExtendImm26/addTarget 私有依赖已克隆进目标类型并重定向 call，零外部程序集引用（修 R144 外部引用致真机 FileNotFound 回退 bug）");
         return 0;
     }
 
@@ -169,7 +188,10 @@ class Program
     }
 
     // 把 helper 方法体逐条克隆到目标 module，operand 用 ImportReference 重映射。
-    static MethodDefinition CloneMethodBody(ModuleDefinition dest, MethodDefinition src, string newName)
+    // remap(可选)：helper 内部方法引用 -> 已克隆进目标类型的方法定义，用于把 helper 私有
+    //   依赖方法的 call 从"外部 NebulaArm64Xref.dll"重定向到"目标类型内的克隆体"(R145)。
+    static MethodDefinition CloneMethodBody(ModuleDefinition dest, MethodDefinition src, string newName,
+        Dictionary<MethodReference, MethodReference> remap = null)
     {
         var md = new MethodDefinition(newName,
             MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
@@ -213,7 +235,14 @@ class Program
                 case OperandType.InlineString:
                     ni = Instruction.Create(i.OpCode, (string)i.Operand); break;
                 case OperandType.InlineMethod:
-                    ni = Instruction.Create(i.OpCode, dest.ImportReference((MethodReference)i.Operand)); break;
+                    var mref = (MethodReference)i.Operand;
+                    // R145：若该 call 指向 helper 内已被克隆的私有依赖方法，改指克隆体，
+                    //   绝不留对外部 NebulaArm64Xref.dll 的引用（该 DLL 不部署到设备）。
+                    if (remap != null && remap.TryGetValue(mref, out var redirected))
+                        ni = Instruction.Create(i.OpCode, dest.ImportReference(redirected));
+                    else
+                        ni = Instruction.Create(i.OpCode, dest.ImportReference(mref));
+                    break;
                 case OperandType.InlineField:
                     ni = Instruction.Create(i.OpCode, dest.ImportReference((FieldReference)i.Operand)); break;
                 case OperandType.InlineType:
