@@ -637,6 +637,24 @@ if command -v dotnet >/dev/null 2>&1; then
   else
     echo "   [R140] ✗ 找不到 $D140_PROJ 或 $IIR140，拒绝产出" >&2; exit 1
   fi
+
+  # [R141] STAGE-DIAG 零行为改变阶段打点：R140 真机证明 obj/class 打点0次(GetInjectedData没走到),
+  #   崩点在 RegisterTypeInIl2Cpp<Il2CppToMonoDelegateReference> 内部更早阶段(hook安装/NewClass/size)。
+  #   本工具在同一 Runtime.dll 上叠加 15 处阶段 tag (RegisterTypeInIl2Cpp 内部):
+  #     GetNativeClassPointer(158/248/291/1354) -> Setup(307) -> NewClass(820)
+  #     -> get_InstanceSize(918/924/1197/1727/1751) -> il2cpp_class_value_size(1667)
+  #     -> CreateClassToken/SetClassInfo/SetNativeClassPointer(3750/3775/3788)
+  #   崩前最后一条 [R141-STAGE] 即精确锁定 mono_class_instance_size 崩在哪个阶段。
+  #   全部 ldstr+WriteLine (S+0->S+0) 栈中立, 不改行为。本地验证: 2221 方法体 0 坏、幂等、崩点保留。
+  D141_PROJ="$ROOT/../../tools/patch_injector_stage/patch_injector_stage.csproj"
+  IIR141="${BEPINEX_CORE_DIR:-}/Il2CppInterop.Runtime.dll"
+  if [ -f "$D141_PROJ" ] && [ -f "$IIR141" ]; then
+    echo "   [R141] STAGE-DIAG RegisterTypeInIl2Cpp 内部阶段打点（15处，零行为改变，幂等）..."
+    dotnet run --project "$D141_PROJ" -c Release -- "$IIR141" || \
+      { echo "   [R141] ✗ 阶段插桩失败，拒绝产出" >&2; exit 1; }
+  else
+    echo "   [R141] ✗ 找不到 $D141_PROJ 或 $IIR141，拒绝产出" >&2; exit 1
+  fi
 else
   echo "   [R134/R135/R136] ✗ 缺 dotnet，无法真修，拒绝产出" >&2; exit 1
 fi
