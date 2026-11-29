@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><Nullable>disable</Nullable><AssemblyName>patch_classinit_substitute</AssemblyName><EnableDefaultCompileItems>true</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup><Reference Include="Mono.Cecil"><HintPath>/tmp/Mono.Cecil.dll</HintPath></Reference></ItemGroup>
+</Project>
