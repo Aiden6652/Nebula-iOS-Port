@@ -43,6 +43,54 @@ static bool nebula_vm_read_page(void *src, void *dst, vm_size_t len) {
 }
 #endif
 
+/* [R146 NEBULA iOS] 根治 SIGBUS：DobbyCodePatch 上游 remap 分支用
+   mach_vm_remap(VM_FLAGS_OVERWRITE|FIXED) 原地替换代码页页表项。真机 BUILD=335b334c
+   铁证：faulting PC 0x11912dd88 的 16K 页 0x11912c000 与 8 个 hook target 同页，
+   Active()->DobbyCodePatch() 无线程同步，Unity 后台 pthread 正在该页取指时
+   页表项被瞬时换掉 -> SIGBUS（栈经 dladdr 错配成 ICU/CloseNLSocket 假符号）。
+   不能用 RW 别名写：UnityFramework __TEXT_EXEC 是 code-signed execute-only，
+   max_protection=RX，别名页提不到 RW（R99~R109 十一轮已证伪）。
+   修法(0降级·跨版本/设备/iOS)：仅在本函数改写跳板的【微秒级窗口】内
+   suspend 除自身外所有线程，写完立刻 resume —— 这正是 Frida/Substrate/上游
+   Dobby 桌面版 inline hook 的标准原子性保障。与"整个 PatchAll 挂起 97s"(R99 死锁)
+   有本质区别：窗口只有单页 vm_remap+memcpy 的几微秒，thread_suspend 保存全部
+   寄存器状态、恢复后精确从原指令继续，不会破坏任何线程的加载步骤，也不会
+   让 Unity 主循环有感知卡顿；DobbyCodePatch 只用 vm_* 系统调用、不取用户态锁，
+   故挂起持锁线程也不会死锁。跨页递归用深度计数保证只在最外层 suspend/resume。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+#include <mach/thread_act.h>
+static volatile int g_r146_patch_depth = 0;
+class R146ThreadFreeze {
+ public:
+  R146ThreadFreeze() : threads_(nullptr), count_(0), self_(MACH_PORT_NULL), active_(false) {
+    if (__sync_add_and_fetch(&g_r146_patch_depth, 1) != 1) return;  /* 递归内层不重复冻结 */
+    kern_return_t kr = task_threads(mach_task_self(), &threads_, &count_);
+    if (kr != KERN_SUCCESS) { threads_ = nullptr; count_ = 0; return; }
+    self_ = mach_thread_self();
+    for (mach_msg_type_number_t i = 0; i < count_; i++) {
+      if (threads_[i] != self_) thread_suspend(threads_[i]);
+    }
+    active_ = true;
+  }
+  ~R146ThreadFreeze() {
+    if (active_) {
+      for (mach_msg_type_number_t i = 0; i < count_; i++) {
+        if (threads_[i] != self_) thread_resume(threads_[i]);
+      }
+    }
+    if (self_ != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), self_);
+    if (threads_) vm_deallocate(mach_task_self(), (vm_address_t)threads_,
+                                count_ * sizeof(thread_t));
+    __sync_sub_and_fetch(&g_r146_patch_depth, 1);
+  }
+ private:
+  thread_t *threads_;
+  mach_msg_type_number_t count_;
+  thread_t self_;
+  bool active_;
+};
+#endif
+
 #if defined(TARGET_ARCH_ARM64)
 #define SYS_mprotect 74
 int mprotect_impl(void *addr, size_t len, int prot) {
@@ -144,10 +192,19 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
       KERN_RETURN_ERROR(kr, -1);
     }
 
-    vm_prot_t prot, max_prot;
-    kr = mach_vm_remap(self_task, (mach_vm_address_t *)&remap_dest_page, page_size, 0,
-                       VM_FLAGS_OVERWRITE | VM_FLAGS_FIXED, self_task, remap_dummy_page, true, &prot, &max_prot,
-                       VM_INHERIT_COPY);
+    /* [R146] 微秒级冻结：仅包住唯一会换页表项的 mach_vm_remap。冻结窗口内只做
+       这一次内核 remap（不调 vm_read/memcpy/用户态锁），彻底排除持锁线程死锁。
+       RAII 覆盖 KERN_RETURN_ERROR 的所有 return 路径；vm_read/memcpy 已在窗口外完成。
+       跨页递归的深度计数保证仅最外层冻结一次。 */
+    {
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+      R146ThreadFreeze r146_freeze;
+#endif
+      vm_prot_t prot, max_prot;
+      kr = mach_vm_remap(self_task, (mach_vm_address_t *)&remap_dest_page, page_size, 0,
+                         VM_FLAGS_OVERWRITE | VM_FLAGS_FIXED, self_task, remap_dummy_page, true, &prot, &max_prot,
+                         VM_INHERIT_COPY);
+    }
     KERN_RETURN_ERROR(kr, -1);
 
     kr = mach_vm_deallocate(self_task, remap_dummy_page, page_size);
@@ -183,15 +240,20 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
       }
       vm_protect_impl = (__typeof(vm_protect) *)pac_sign((void *)vm_protect_impl);
     }
+    /* [R146] 冻结包住整个 RW->写->RX 窗口：这段期间代码页短暂失去 X 权限，
+       后台线程若此刻取指会 SIGBUS。窗口内只做 vm_protect+memcpy（无用户态锁），
+       RAII 覆盖所有 return 路径。 */
     {
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+      R146ThreadFreeze r146_freeze;
+#endif
       kr = vm_protect_impl(self_task, remap_dest_page, page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-      KERN_RETURN_ERROR(kr, -1);
-
-      memcpy((void *)(patch_page + ((uint64_t)address - remap_dest_page)), buffer, buffer_size);
-
-      kr = vm_protect_impl(self_task, remap_dest_page, page_size, false, orig_prot);
-      KERN_RETURN_ERROR(kr, -1);
+      if (kr == KERN_SUCCESS) {
+        memcpy((void *)(patch_page + ((uint64_t)address - remap_dest_page)), buffer, buffer_size);
+        kr = vm_protect_impl(self_task, remap_dest_page, page_size, false, orig_prot);
+      }
     }
+    KERN_RETURN_ERROR(kr, -1);
   }
 
   ClearCache(address, (void *)((addr_t)address + buffer_size));
