@@ -91,6 +91,33 @@ class R146ThreadFreeze {
 };
 #endif
 
+/* [R147 NEBULA iOS] execute-only 页 hook 写完后 protection 丢 X 自愈。
+   真机 BUILD=38af33ed：faulting PC 0x11668bafc 精确等于 XREF hook target
+   t0=0x11668BAFC，SIGSEGV 取指失败；同页 5+ hook target 多次 remap/vm_protect
+   后最终 protection 不含 VM_PROT_EXECUTE -> 主线程 Execute 阶段执行到即崩。
+   写完后读回，缺 X 则强制恢复 RX 并打点；这是 inline hook 的标准正确性保障。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+static void nebula_r147_ensure_rx(addr_t page, addr_t hook_addr) {
+  vm_region_submap_info_64 info;
+  mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+  mach_vm_address_t a = page;
+  mach_vm_size_t sz = 0;
+  natural_t depth = 0;
+  kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &a, &sz, &depth,
+                        (vm_region_recurse_info_t)&info, &cnt);
+  if (kr != KERN_SUCCESS || info.is_submap) return;
+  if (info.protection & VM_PROT_EXECUTE) {
+    DEBUG_LOG("[R147] hook %p page %p prot=0x%x X ok", (void *)hook_addr, (void *)page, info.protection);
+    return;
+  }
+  ERROR_LOG("[R147] hook %p page %p lost X prot=0x%x -> force RX", (void *)hook_addr, (void *)page, info.protection);
+  vm_prot_t restore = (vm_prot_t)(info.max_protection | VM_PROT_EXECUTE);
+  kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, restore);
+  if (kr != KERN_SUCCESS)
+    ERROR_LOG("[R147] force RX failed: %s", mach_error_string(kr));
+}
+#endif
+
 #if defined(TARGET_ARCH_ARM64)
 #define SYS_mprotect 74
 int mprotect_impl(void *addr, size_t len, int prot) {
@@ -256,6 +283,9 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
     KERN_RETURN_ERROR(kr, -1);
   }
 
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+  nebula_r147_ensure_rx(patch_page, (addr_t)address);
+#endif
   ClearCache(address, (void *)((addr_t)address + buffer_size));
 
   return 0;
