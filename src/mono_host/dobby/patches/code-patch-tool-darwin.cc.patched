@@ -97,7 +97,7 @@ class R146ThreadFreeze {
    后最终 protection 不含 VM_PROT_EXECUTE -> 主线程 Execute 阶段执行到即崩。
    写完后读回，缺 X 则强制恢复 RX 并打点；这是 inline hook 的标准正确性保障。 */
 #if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
-static void nebula_r147_ensure_rx(addr_t page, addr_t hook_addr) {
+static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
   vm_region_submap_info_64 info;
   mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
   mach_vm_address_t a = page;
@@ -106,15 +106,39 @@ static void nebula_r147_ensure_rx(addr_t page, addr_t hook_addr) {
   kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &a, &sz, &depth,
                         (vm_region_recurse_info_t)&info, &cnt);
   if (kr != KERN_SUCCESS || info.is_submap) return;
-  if (info.protection & VM_PROT_EXECUTE) {
-    DEBUG_LOG("[R147] hook %p page %p prot=0x%x X ok", (void *)hook_addr, (void *)page, info.protection);
-    return;
+
+  /* [R148 诊断] vm_read 读回跳板前 12 字节 + 页完整 R/W/X/max —— 一次定位 faulting PC。
+     faulting PC 精确停在 detour target 入口：Dobby ARM64 跳板 = ldr x17,[pc,#8]; br x17;
+     .quad target。若页 execute-only(--X, 无 R)，执行跳板第一条 ldr 数据读本页即 SIGSEGV。 */
+  vm_address_t tramp_data = 0;
+  vm_size_t tramp_size = 0;
+  kern_return_t rkr = vm_read(mach_task_self(), (vm_address_t)(uintptr_t)hook_addr, 12,
+                              &tramp_data, &tramp_size);
+  if (rkr == KERN_SUCCESS && tramp_size >= 8) {
+    uint32_t *w = (uint32_t *)tramp_data;
+    ERROR_LOG("[R148-DIAG] hook=%p prot=0x%x max=0x%x share=%d tramp=%08x %08x %08x",
+              (void *)hook_addr, info.protection, info.max_protection, info.share_mode,
+              w[0], w[1], w[2]);
+    vm_deallocate(mach_task_self(), tramp_data, tramp_size);
+  } else {
+    ERROR_LOG("[R148-DIAG] hook=%p prot=0x%x max=0x%x share=%d vm_read tramp failed kr=%d",
+              (void *)hook_addr, info.protection, info.max_protection, info.share_mode, rkr);
   }
-  ERROR_LOG("[R147] hook %p page %p lost X prot=0x%x -> force RX", (void *)hook_addr, (void *)page, info.protection);
-  vm_prot_t restore = (vm_prot_t)(info.max_protection | VM_PROT_EXECUTE);
-  kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, restore);
+
+  /* [R148 真修] inline hook 跳板页必须同时具备 R+X：缺 X 无法取指，缺 R 无法读跳板内嵌
+     literal(ldr x17,[pc,#8])。R147 只补 X，漏了 execute-only(--X) 的 R 位。 */
+  bool lost_r = !(info.protection & VM_PROT_READ);
+  bool lost_x = !(info.protection & VM_PROT_EXECUTE);
+  if (!lost_r && !lost_x) return;
+  ERROR_LOG("[R148] hook=%p page=%p lostR=%d lostX=%d prot=0x%x -> force RRX",
+            (void *)hook_addr, (void *)page, lost_r, lost_x, info.protection);
+  vm_prot_t want = (vm_prot_t)(info.max_protection | VM_PROT_READ | VM_PROT_EXECUTE);
+  kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, want);
   if (kr != KERN_SUCCESS)
-    ERROR_LOG("[R147] force RX failed: %s", mach_error_string(kr));
+    kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false,
+                         (vm_prot_t)info.max_protection);
+  if (kr != KERN_SUCCESS)
+    ERROR_LOG("[R148] force RRX failed: %s", mach_error_string(kr));
 }
 #endif
 
@@ -284,7 +308,7 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
   }
 
 #if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
-  nebula_r147_ensure_rx(patch_page, (addr_t)address);
+  nebula_r148_ensure_rrx(patch_page, (addr_t)address);
 #endif
   ClearCache(address, (void *)((addr_t)address + buffer_size));
 
