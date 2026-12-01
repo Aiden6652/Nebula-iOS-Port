@@ -654,6 +654,27 @@ else
   echo "   [R134/R135/R136] ✗ 缺 dotnet，无法真修，拒绝产出" >&2; exit 1
 fi
 
+# [R150] Version.Parse 兼容性 patch（BepInEx.Core，HarmonyX prefix，模组 DLL 一字节不动）。
+#   真机 iOS LogOutput.log：GamePatch.TORGamePatch..cctor()
+#     -> Version.Parse("0.0.1+00d126c2...") -> FormatException -> 插件加载失败（衣柜解锁未装）。
+#     同 dll 在 PC（Unity Mono corelib 宽容 '+metadata'）成功。corelib 是 mixed-mode，Cecil 写不了。
+#   修法：给 BepInEx.Core 注入 NebulaVersionCompat（Prefix 按 semver 截 '+' + Install 用 HarmonyX
+#     挂到 System.Version.Parse(string)），在 BaseChainloader.Execute() 入口调用。加载器侧真修、
+#     对齐 PC、跨插件通用、对正常版本号零影响。桌面验证：patch 前 FormatException，patch 后 0.0.1。
+#   必须在 R88 facade patch 之后、blob 打包之前；工具幂等；失败硬中止（无兜底）。
+if [ -n "${BEPINEX_CORE_DIR:-}" ] && command -v dotnet >/dev/null 2>&1; then
+  V150_PROJ="$ROOT/../../tools/patch_version_compat/patch_version_compat.csproj"
+  if [ -f "$V150_PROJ" ]; then
+    echo "   [R150] 给 BepInEx.Core 注入 Version.Parse 兼容性 prefix（幂等）..."
+    dotnet run --project "$V150_PROJ" -c Release -- "$BEPINEX_CORE_DIR"/BepInEx.Core.dll || \
+      { echo "   [R150] ✗ Version.Parse 兼容 patch 失败，拒绝产出会崩的包" >&2; exit 1; }
+  else
+    echo "   [R150] ✗ 找不到 $V150_PROJ，拒绝产出" >&2; exit 1
+  fi
+else
+  echo "   [R150] ✗ 缺 dotnet 或 BEPINEX_CORE_DIR，无法注入 Version 兼容 patch，拒绝产出" >&2; exit 1
+fi
+
 python3 - "$MONO_ROOT" "${BEPINEX_CORE_DIR:-}" "$BLOB" "$ROOT" "$FACADE_SHA_MARK" <<'PY'
 import sys, os, struct
 mono_root = sys.argv[1]
