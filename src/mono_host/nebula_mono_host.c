@@ -2509,7 +2509,7 @@ static void neb_jit_trap(int sig, siginfo_t *si, void *ucv)
                 fprintf(g_logfp,
                         "   [R152] fault页=%p prot=0x%x max=0x%x share=%d size=0x%llx R=%d X=%d\n",
                         (void *)pg152, bi152.protection, bi152.max_protection,
-                        bi152.share_mode, (unsigned long long)sz152,
+                        bi152.shared, (unsigned long long)sz152,
                         !!(bi152.protection & VM_PROT_READ),
                         !!(bi152.protection & VM_PROT_EXECUTE));
             else
