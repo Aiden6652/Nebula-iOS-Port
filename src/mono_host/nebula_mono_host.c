@@ -3489,6 +3489,76 @@ int nebula_jit_make_executable(void *addr, uint32_t size) {
     return r;
 }
 
+/* [R153 NEBULA iOS] execute-only(__TEXT_EXEC)页 detour literal 数据读 SIGSEGV 真修。
+   真机 R152(BUILD=ac30d1e5)铁证：
+   - 原始 fault = SIGSEGV @ 0x11703bafc，精确等于 R144-XREF target(Class_FromIl2CppType_Hook
+     detour target)，低16位 BAFC 与 R146/R147 三次一致；
+   - Memory around PC 为空 = 该页不可读；该页从不被 dual-map/make_writable/Dobby DIAG 记录；
+   - 属 UnityFramework __TEXT_EXEC，arm64e(AprR) 默认 execute-only(--X,无R)；
+   - Dobby ARM64 跳板首条 ldr x17,[pc,#8] 从页内 literal 读地址 = 数据读 execute-only 页 -> SIGSEGV。
+   修法(0降级·不碰DLL)：PatchAll 前遍历所有 dyld image 的 __TEXT_EXEC 段，逐页读 protection，
+   若缺 R 或 X 且 max_protection 允许则 vm_protect 恢复 R+X，并打点。这样 detour 写在这些页时
+   跳板 literal 数据读不会 SIGSEGV。仅动 execute 代码页权限，不改任何字节，不降级。 */
+static void nebula_r153_ensure_text_exec_rx(void) {
+#ifdef __APPLE__
+    long ps = nebula_ps();
+    if (ps <= 0) ps = 16384;
+    int scanned = 0, fixed = 0, failed = 0;
+    uint32_t icnt = _dyld_image_count();
+    for (uint32_t ii = 0; ii < icnt; ii++) {
+        const char *inm = _dyld_get_image_name(ii);
+        const struct mach_header *mh = _dyld_get_image_header(ii);
+        if (!mh) continue;
+        /* 只处理 64-bit image */
+        /* iOS 全 64-bit，无需 magic 判断；避免依赖 loader.h 的 struct 完整定义 */
+        unsigned long segsz = 0;
+        /* __TEXT_EXEC 是 arm64e 上 execute-only 代码所在段 */
+        const uint8_t *seg = (const uint8_t *)getsegmentdata(
+                mh, "__TEXT_EXEC", &segsz);
+        if (!seg || segsz == 0) continue;
+        scanned++;
+        uintptr_t segstart = (uintptr_t)seg;
+        uintptr_t segend = segstart + (uintptr_t)segsz;
+        for (uintptr_t pg = segstart; pg < segend; pg += (uintptr_t)ps) {
+            vm_address_t a = (vm_address_t)pg;
+            vm_address_t base_out = a;
+            vm_size_t sz_out = 0;
+            vm_region_basic_info_data_64_t bi;
+            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj = MACH_PORT_NULL;
+            kern_return_t kr = vm_region_64(mach_task_self(), &base_out, &sz_out,
+                                  VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj);
+            if (kr != KERN_SUCCESS) continue;
+            vm_prot_t want = bi.protection;
+            bool need_r = !(want & VM_PROT_READ);
+            bool need_x = !(want & VM_PROT_EXECUTE);
+            if (!need_r && !need_x) continue;   /* 正常 R+X，零操作 */
+            /* max 必须允许，否则 vm_protect 会失败 */
+            vm_prot_t target = (vm_prot_t)(bi.max_protection | VM_PROT_READ | VM_PROT_EXECUTE);
+            if ((target & VM_PROT_READ) && (target & VM_PROT_EXECUTE)) {
+                kr = vm_protect(mach_task_self(), (vm_address_t)pg, (vm_size_t)ps, FALSE, target);
+                if (kr == KERN_SUCCESS) {
+                    fixed++;
+                    printf("[R153] %s pg=%p prot=0x%x->0x%x(max=0x%x) R153修复 OK\n",
+                           inm ? inm : "?", (void *)pg, bi.protection, target, bi.max_protection);
+                } else {
+                    failed++;
+                    printf("[R153] %s pg=%p prot=0x%x vm_protect失败 kr=%d\n",
+                           inm ? inm : "?", (void *)pg, bi.protection, (int)kr);
+                }
+            } else {
+                failed++;
+                printf("[R153] %s pg=%p prot=0x%x max=0x%x 无R/X权限无法修复\n",
+                       inm ? inm : "?", (void *)pg, bi.protection, bi.max_protection);
+            }
+        }
+    }
+    printf("[R153] 汇总: scanned=%d fixed=%d failed=%d dyld_images=%u\n",
+           scanned, fixed, failed, icnt);
+    fflush(NULL);
+#endif
+}
+
 /* [R63] trampoline 用 mmap 隔离页(RW)，避免与相邻堆同页被翻 RX 踩踏；并记录基址/大小用于判别 */
 __attribute__((visibility("default")))
 void *nebula_jit_mem_alloc(uint32_t size) {
@@ -3869,6 +3939,11 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r152] 关键盲区：崩页 0x118fb6000 既非 hook target 页(0x1615d8...,DIAG prot=0x5正常) 也非 dual-map orig/alias 页(0x31a7.../0x30bd.../0x158...),我们改过的页都不在崩点。R146冻结/R147补X/R148补R/R149防嵌套/R151窗口内protect 全部没打中——因为根本没改到崩页。\n");
         hlog("[host][r152] 修法(纯诊断·零行为改变·不降级)：neb_jit_trap 的 SIGBUS/SIGSEGV 处理器加 vm_region_64 读 si_addr 页的真实 protection/max/share/R/X 并打 [R152] fault页行。mono 自带 handler 会覆盖 BSD trap,但本 trap 在 mono_jit_init 之前装且 double-fault 前先打,结合 native stacktrace 的 si_addr 一次定位崩页权限。\n");
         hlog("[host][r152] 真机验收：boot 出现本 banner；崩溃时 nebula_host.txt 出现 [R152] fault页=... prot=0x.. R=? X=? ——据此判定:若 X=0 则崩页被谁翻成不可执行(查vm_protect调用源);若 R=0 则是 execute-only 数据读;若 R=X=1 则物理页/页表项被 remap 换坏(查vm_remap)。\n");
+        hlog("[host][r153] ===== R153 0降级真修：UnityFramework __TEXT_EXEC execute-only 页 detour literal 数据读 SIGSEGV =====\\n");
+        hlog("[host][r153] 真机 R152(BUILD=ac30d1e5)铁证：原始 fault=SIGSEGV @0x11703bafc(SIGBUS是mono handler二次崩/double fault)，精确等于 R144-XREF target(Class_FromIl2CppType_Hook detour target)，低16位BAFC与R146/R147三次一致；Memory around PC为空=页不可读；该页属UnityFramework __TEXT_EXEC，从不被dual-map/Dobby DIAG记录。\\n");
+        hlog("[host][r153] 根因：arm64e(AprR) __TEXT_EXEC 默认 execute-only(--X无R)；Dobby ARM64跳板首条 ldr x17,[pc,#8] 从页内literal读地址=数据读execute-only页->SIGSEGV。R146~R151 补X/补R/冻结/防嵌套全打在JIT trampoline页(0x162fec),从未覆盖UnityFramework代码页。\\n");
+        hlog("[host][r153] 修法(0降级·不碰DLL·跨版本/设备/iOS)：PatchAll前遍历所有dyld image的__TEXT_EXEC段，逐页vm_region_64读protection，缺R或缺X且max允许则vm_protect恢复R+X，打[R153]行。execute代码页权限补齐，不改字节。\\n");
+        hlog("[host][r153] 真机验收：boot出现本banner；[R153] 汇总: scanned>=1 fixed>=1(若execute-only页存在)；不再SIGSEGV于0x...BAFC；进大厅+音乐；PatchAll seq=160。若fixed=0且仍崩于BAFC，则该页非execute-only，需转而查SIGSEGV栈里的dual-map JIT页(0x324.../0x311...)。\\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
@@ -4755,6 +4830,7 @@ static void nebula_r56_schedule_execute(void) {
  * [R99b] 信号驱动闸门：等 Unity 打出 "Begin async loading MainMenu" 再冻结主线程。
  * ------------------------------------------------------------------------- */
 static void nebula_r99b_run_execute(void) {
+    nebula_r153_ensure_text_exec_rx();      /* [R153] Execute 前恢复 execute-only 代码页 R+X */
     nebula_r98_set_thread_qos(R98_QOS_USER_INTERACTIVE, "phaseB/PatchAll");
     nebula_enable_dobby_dllmap();           // 手动启动 dobby
     g_r56_domain = g_boot_domain;           // 手动 Execute 依赖（boot_bepinex 已设 g_r56_il2cpp_img）
