@@ -110,8 +110,8 @@ static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
   /* [R148 诊断] vm_read 读回跳板前 12 字节 + 页完整 R/W/X/max —— 一次定位 faulting PC。
      faulting PC 精确停在 detour target 入口：Dobby ARM64 跳板 = ldr x17,[pc,#8]; br x17;
      .quad target。若页 execute-only(--X, 无 R)，执行跳板第一条 ldr 数据读本页即 SIGSEGV。 */
-  vm_address_t tramp_data = 0;
-  vm_size_t tramp_size = 0;
+  vm_offset_t tramp_data = 0;
+  mach_msg_type_number_t tramp_size = 0;
   kern_return_t rkr = vm_read(mach_task_self(), (vm_address_t)(uintptr_t)hook_addr, 12,
                               &tramp_data, &tramp_size);
   if (rkr == KERN_SUCCESS && tramp_size >= 8) {
