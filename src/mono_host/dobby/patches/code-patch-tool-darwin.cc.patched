@@ -117,7 +117,10 @@ static volatile long g_r151_readfail_count = 0;
 
 static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
   long seq = __sync_add_and_fetch(&g_r151_call_count, 1);
-  bool do_log = (seq <= 10) || (seq % 10000 == 0);
+  /* [R152] 节流放宽到每100条：R151 的前10条只见 hook 页 0x1615d8000(prot=0x5正常)，
+     崩页 0x118fb6000 未被覆盖 —— 每百条打点可显示全部 hook 页，消除诊断盲区。
+     158 hook 约打 12 条，日志仍很小。 */
+  bool do_log = (seq <= 10) || (seq % 100 == 0);
 
   vm_region_submap_info_64 info;
   mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;

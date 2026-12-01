@@ -2489,6 +2489,33 @@ static void neb_jit_trap(int sig, siginfo_t *si, void *ucv)
                 sig, si ? si->si_code : 0, si ? si->si_addr : NULL,
                 (unsigned long)pc, pdesc,
                 g_last_step ? g_last_step : "(null)", rss_mb());
+        /* [R152] 读 faulting 页真实 protection/max/share —— 一次定位 SIGBUS 页权限。
+           R151 铁证：崩页 0x118fb6000 既非 hook target 页(0x1615d8...) 也非
+           dual-map orig/alias 页(0x31a7.../0x30bd...)，改过的页都不在崩点。
+           用 vm_region_64 直接读，回答：该页到底有没有 X/R、是不是 execute-only。 */
+        if (pc) {
+            long ps152 = sysconf(_SC_PAGESIZE);
+            if (ps152 <= 0) ps152 = 16384;
+            vm_address_t pg152 = (vm_address_t)(pc & ~((uintptr_t)ps152 - 1));
+            vm_address_t a152 = pg152;
+            vm_size_t sz152 = 0;
+            vm_region_basic_info_data_64_t bi152;
+            mach_msg_type_number_t cnt152 = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj152 = MACH_PORT_NULL;
+            kern_return_t kr152 = vm_region_64(mach_task_self(), &a152, &sz152,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&bi152, &cnt152, &obj152);
+            if (kr152 == KERN_SUCCESS && a152 == pg152)
+                fprintf(g_logfp,
+                        "   [R152] fault页=%p prot=0x%x max=0x%x share=%d size=0x%llx R=%d X=%d\n",
+                        (void *)pg152, bi152.protection, bi152.max_protection,
+                        bi152.share_mode, (unsigned long long)sz152,
+                        !!(bi152.protection & VM_PROT_READ),
+                        !!(bi152.protection & VM_PROT_EXECUTE));
+            else
+                fprintf(g_logfp, "   [R152] fault页=%p vm_region_64 失败 kr=%d 或 base不符(a=%p)\n",
+                        (void *)pg152, (int)kr152, (void *)a152);
+        }
         fflush(g_logfp);
     }
     if (g_neb_log)
@@ -3837,6 +3864,11 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r150] 修法(0降级·加载器侧·跨插件通用)：build_ios.sh 用 Cecil 给 BepInEx.Core 注入 NebulaVersionCompat——Prefix(ref string) 按 semver 截掉 '+' 后 build metadata；Install() 用 HarmonyX 挂到 System.Version.Parse(string)；BaseChainloader.Execute() 入口调用(所有插件加载前)。语义正确、对齐PC、对无+'正常版本号零影响，所有带hash版本号的插件一并按PC行为加载。\n");
         hlog("[host][r150] 台式验证：patch 前 Version.Parse(\"0.0.1+hash\") 抛 FormatException，patch 后=0.0.1；正常 1.2.3.4 零影响；注入dll GetTypes 121->122 全过。\n");
         hlog("[host][r150] 真机验收：boot 出现本 banner；GamePatch 加载成功(不再 FormatException/TypeInitializationException)，衣柜解锁补丁加载完成；配合 R149(alias嵌套) 不再 SIGBUS；NOS NebulaLog.txt 写入；进大厅+音乐。\n");
+        hlog("[host][r152] ===== R152 崩溃页权限取证：SIGBUS 盲区一次定位（R151 根因证伪后）=====\n");
+        hlog("[host][r152] 真机 R151(BUILD=bc0f5c7e)铁证：①600MB止血成功(DIAG仅前10条+每万条,freeze active:72线程生效) ②PatchAll历史首次跑满 seq=160 ok=158(心跳seq=140) ③R148根因【证伪】——DIAG全 prot=0x5(R+X完整)、force=0,execute-only缺R页根本不存在,ensure_rrx自愈从未触发 ④仍 SIGBUS:faulting PC 0x118fb7afc+后台_pthread_start+假符号CloseNLSocket/DllCanUnloadNow。\n");
+        hlog("[host][r152] 关键盲区：崩页 0x118fb6000 既非 hook target 页(0x1615d8...,DIAG prot=0x5正常) 也非 dual-map orig/alias 页(0x31a7.../0x30bd.../0x158...),我们改过的页都不在崩点。R146冻结/R147补X/R148补R/R149防嵌套/R151窗口内protect 全部没打中——因为根本没改到崩页。\n");
+        hlog("[host][r152] 修法(纯诊断·零行为改变·不降级)：neb_jit_trap 的 SIGBUS/SIGSEGV 处理器加 vm_region_64 读 si_addr 页的真实 protection/max/share/R/X 并打 [R152] fault页行。mono 自带 handler 会覆盖 BSD trap,但本 trap 在 mono_jit_init 之前装且 double-fault 前先打,结合 native stacktrace 的 si_addr 一次定位崩页权限。\n");
+        hlog("[host][r152] 真机验收：boot 出现本 banner；崩溃时 nebula_host.txt 出现 [R152] fault页=... prot=0x.. R=? X=? ——据此判定:若 X=0 则崩页被谁翻成不可执行(查vm_protect调用源);若 R=0 则是 execute-only 数据读;若 R=X=1 则物理页/页表项被 remap 换坏(查vm_remap)。\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
