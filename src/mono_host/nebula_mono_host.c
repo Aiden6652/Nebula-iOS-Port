@@ -3365,8 +3365,17 @@ static int nebula_is_tramp(uintptr_t base) {
 static uintptr_t nebula_jit_alias_base(uintptr_t base) {
     long ps = nebula_ps();
     base &= ~((uintptr_t)ps - 1);
-    for (int i = 0; i < g_nebula_alias_n; i++)
+    /* [R149] 防别名嵌套：传入页若本身已是 RW 别名，直接返回自身，绝不再建一层。
+       真机 R148 铁证：#621 orig 0x3204a8000->alias 0x16dbf8000，紧接着 #622 对
+       0x16dbf8000 再建别名 0x16dbfc000 —— 跳板写到错误别名页，原页代码损坏，
+       后台 pthread 取指 SIGBUS @0x119151d88。 */
+    for (int i = 0; i < g_nebula_alias_n; i++) {
         if (g_nebula_alias[i].orig == base) return g_nebula_alias[i].alias;
+        if (g_nebula_alias[i].alias == base) {
+            hlog("[host][r149] 防嵌套: @%p 已是 RW 别名(#%d)，返回自身", (void *)base, i + 1);
+            return base;
+        }
+    }
     if (!nebula_alias_reserve()) return base;   /* [R121] 扩容失败才回退，且已打日志 */
     vm_address_t ali = 0;
     vm_size_t sz = (vm_size_t)ps;
@@ -3399,9 +3408,14 @@ void *nebula_jit_alias(void *addr) {
     long ps = nebula_ps();
     uintptr_t ua = (uintptr_t)addr;
     uintptr_t base = ua & ~((uintptr_t)ps - 1);
-    for (int i = 0; i < g_nebula_alias_n; i++)
+    for (int i = 0; i < g_nebula_alias_n; i++) {
         if (g_nebula_alias[i].orig == base)
             return (void *)(g_nebula_alias[i].alias + (ua - base));
+        if (g_nebula_alias[i].alias == base) {
+            hlog("[host][r149] 防嵌套(alias): @%p 已是 RW 别名(#%d)，返回自身+偏移", (void *)base, i + 1);
+            return addr;  /* 已是别名页，原样返回(本就是 RW) */
+        }
+    }
     if (nebula_is_tramp(base)) return addr;   /* trampoline 页本身已 RW */
     /* [R121] 懒建：任何未登记的代码页都当场建 RW 别名，避免写端拿到 RX 原页 */
     uintptr_t ali = nebula_jit_alias_base(base);
@@ -3813,6 +3827,11 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r148] 根因(真机BUILD=2ce90798铁证)：faulting PC 两次精确等于 Class_FromIl2CppType_Hook 的 detour target——R146 0x11668bafc=t0 0x11668BAFC、R147 0x1163bbafc=t0 0x1163BBAFC，低16位固定BAFC/90E4，ASLR只换高位；主线程Execute阶段、页有X(R147零lostX打点)。设备=Apple M4=arm64e(APRR/PAC)。反编译 Il2CppInterop: FindTargetMethod()=JumpTargets(il2cpp_class_from_il2cpp_type导出,false).Single()，把该导出thunk的B/BL目标(BAFC)当detour地址；Dobby ARM64跳板=ldr x17,[pc,#8];br x17;.quad target，第一条ldr从跳板内嵌literal读地址=数据读本页。R147只确保X、从不查R——remap/vm_protect恢复后页若变成execute-only(--X,无R)，执行跳板第一条ldr即SIGSEGV，faulting PC正好停在target入口。R146冻结(竞态)、R147补X(保护)均证伪。\n");
         hlog("[host][r148] 修法(0降级·跨版本/设备/iOS·只改Dobby源码patch·R146冻结保留)：nebula_r147_ensure_rx 升级为 nebula_r148_ensure_rrx——(1)诊断:vm_read读回跳板前12字节+页完整R/W/X/max打[R148-DIAG]日志，一次定位；(2)真修:检测缺R或缺X，以max_protection|R|X强制mach_vm_protect恢复(失败回退max_protection)，inline hook跳板页必须同时R+X的标准正确性保障，非绕过非降级，正常RWX零操作。本地:语法stub编译PASS、括号配平37/37+209/209、R146冻结5处完整、ensure_rrx定义/调用各1。\n");
         hlog("[host][r148] 真机验收点：boot出现本banner；[R148-DIAG]打点看hook页prot与tramp字节(若prot=0x4且tramp首指令=ldr则根因命中)；[R148]若打lostR=1则自愈生效；不再SIGSEGV于Class_FromIl2CppType target；NOS NebulaLog.txt写入；进大厅+音乐；PatchAll保持seq≈160。\n");
+        hlog("[host][r149] ===== R149 确凿代码真修：dual-map 别名嵌套致跳板写错页 + Dobby ERROR_LOG 打点通道证伪（R147/R148『零打点=证伪』方法论错误）=====\n");
+        hlog("[host][r149] 根因(真机BUILD=028b87b9铁证)：faulting PC 0x119151d88 不再等于 XREF target(低16位1d88, 非BAFC)，SIGBUS + 后台pthread(_pthread_start) + 假符号CloseNLSocket/DllCanUnloadNow，紧邻 dual-map 写页 #621-626。日志铁证别名嵌套：#621 @0x3204a8000->0x16dbf8000，紧接 #622 @0x16dbf8000->0x16dbfc000—— nebula_jit_alias/_base 只查 orig==base、不查 alias==base，把已建 RW 别名页又当源页建别名，跳板写到错误别名页，目标原页代码损坏，后台线程取指 SIGBUS。\n");
+        hlog("[host][r149] 方法论纠错：Dobby 的 ERROR_LOG 输出通道不进 nebula_host.txt(连 R146 mach error/R112 打点都零输出)，故 R147『零打点=页有X』、R148『零DIAG=ensure未执行』推断均不成立——不是证伪，是没看见。本版改用 hlog(printf->[mono-out]->日志)做宿主侧诊断。\n");
+        hlog("[host][r149] 修法(0降级·只改 host.c dual-map·R146冻结/R148 RRX 保留)：nebula_jit_alias_base 与 nebula_jit_alias 的查找循环均加 alias==base 判断——传入页若已是 RW 别名则直接返回自身(不得再建嵌套别名)，命中打 [host][r149] 防嵌套。本地:两文件各2处命中、括号配平。\n");
+        hlog("[host][r149] 真机验收点：boot 出现本 banner；不再出现 dual-map 别名→别名嵌套(#N orig=0x16... 或 orig 是已建alias)；不再 SIGBUS 于 0x11915xxx；NOS NebulaLog.txt 写入；进大厅+音乐；PatchAll seq≈160。\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
