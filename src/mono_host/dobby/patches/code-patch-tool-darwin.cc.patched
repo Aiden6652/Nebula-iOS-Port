@@ -65,7 +65,13 @@ class R146ThreadFreeze {
   R146ThreadFreeze() : threads_(nullptr), count_(0), self_(MACH_PORT_NULL), active_(false) {
     if (__sync_add_and_fetch(&g_r146_patch_depth, 1) != 1) return;  /* 递归内层不重复冻结 */
     kern_return_t kr = task_threads(mach_task_self(), &threads_, &count_);
-    if (kr != KERN_SUCCESS) { threads_ = nullptr; count_ = 0; return; }
+    if (kr != KERN_SUCCESS) {
+      printf("[R151] freeze task_threads FAILED kr=%d\n", kr);
+      threads_ = nullptr; count_ = 0; return;
+    }
+    /* [R151] 一次性诊断：确认冻结真拿到了全部线程(printf->stdout->[mono-out]->日志) */
+    { static int r151_reported = 0; if (!r151_reported) { r151_reported = 1;
+        printf("[R151] freeze active: %u threads suspended\n", (unsigned)count_); } }
     self_ = mach_thread_self();
     for (mach_msg_type_number_t i = 0; i < count_; i++) {
       if (threads_[i] != self_) thread_suspend(threads_[i]);
@@ -91,13 +97,28 @@ class R146ThreadFreeze {
 };
 #endif
 
-/* [R147 NEBULA iOS] execute-only 页 hook 写完后 protection 丢 X 自愈。
+/* [R147/R148 NEBULA iOS] execute-only 页 hook 写完后 protection 丢 X 自愈。
    真机 BUILD=38af33ed：faulting PC 0x11668bafc 精确等于 XREF hook target
    t0=0x11668BAFC，SIGSEGV 取指失败；同页 5+ hook target 多次 remap/vm_protect
    后最终 protection 不含 VM_PROT_EXECUTE -> 主线程 Execute 阶段执行到即崩。
-   写完后读回，缺 X 则强制恢复 RX 并打点；这是 inline hook 的标准正确性保障。 */
+   写完后读回，缺 X 则强制恢复 RX 并打点；这是 inline hook 的标准正确性保障。
+
+   [R151] 真机反馈：本函数 DIAG 打点刷出 600MB 日志 —— 证明 DobbyCodePatch
+   被【极高频】调用。高频同步 printf(落盘)本身把窗口拉成毫秒级并制造 IO 竞态，
+   是 SIGBUS 放大器。R151 止血+可观测：
+   (1) 打点节流：前 10 次 + 每 10000 次一条，日志从 600MB 降到几 KB；
+   (2) 聚合计数 call/force/readfail：下次真机日志直接读出调用频率与 force 频率，
+       定位"为何高频"根因，而不是盲目去重引入正确性回归；
+   (3) mach_vm_protect 仍包进 R146ThreadFreeze 微秒窗口(修 R148 窗口外竞态)。 */
 #if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+static volatile long g_r151_call_count = 0;
+static volatile long g_r151_force_count = 0;
+static volatile long g_r151_readfail_count = 0;
+
 static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
+  long seq = __sync_add_and_fetch(&g_r151_call_count, 1);
+  bool do_log = (seq <= 10) || (seq % 10000 == 0);
+
   vm_region_submap_info_64 info;
   mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
   mach_vm_address_t a = page;
@@ -107,38 +128,47 @@ static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
                         (vm_region_recurse_info_t)&info, &cnt);
   if (kr != KERN_SUCCESS || info.is_submap) return;
 
-  /* [R148 诊断] vm_read 读回跳板前 12 字节 + 页完整 R/W/X/max —— 一次定位 faulting PC。
+  /* vm_read 读回跳板前 12 字节 + 页完整 R/W/X/max —— 一次定位 faulting PC。
      faulting PC 精确停在 detour target 入口：Dobby ARM64 跳板 = ldr x17,[pc,#8]; br x17;
      .quad target。若页 execute-only(--X, 无 R)，执行跳板第一条 ldr 数据读本页即 SIGSEGV。 */
+  uint32_t w[3] = {0, 0, 0};
   vm_offset_t tramp_data = 0;
   mach_msg_type_number_t tramp_size = 0;
   kern_return_t rkr = vm_read(mach_task_self(), (vm_address_t)(uintptr_t)hook_addr, 12,
                               &tramp_data, &tramp_size);
-  if (rkr == KERN_SUCCESS && tramp_size >= 8) {
-    uint32_t *w = (uint32_t *)tramp_data;
-    ERROR_LOG("[R148-DIAG] hook=%p prot=0x%x max=0x%x share=%d tramp=%08x %08x %08x",
-              (void *)hook_addr, info.protection, info.max_protection, info.share_mode,
-              w[0], w[1], w[2]);
+  if (rkr == KERN_SUCCESS && tramp_size >= 12) {
+    __builtin_memcpy(w, (const void *)tramp_data, 12);
     vm_deallocate(mach_task_self(), tramp_data, tramp_size);
   } else {
-    ERROR_LOG("[R148-DIAG] hook=%p prot=0x%x max=0x%x share=%d vm_read tramp failed kr=%d",
-              (void *)hook_addr, info.protection, info.max_protection, info.share_mode, rkr);
+    __sync_add_and_fetch(&g_r151_readfail_count, 1);
+    if (tramp_data) vm_deallocate(mach_task_self(), tramp_data, tramp_size);
   }
+
+  bool lost_r = !(info.protection & VM_PROT_READ);
+  bool lost_x = !(info.protection & VM_PROT_EXECUTE);
+  if (do_log)
+    printf("[R151-DIAG] seq=%ld force=%ld rf=%ld hook=%p prot=0x%x max=0x%x share=%d tramp=%08x %08x %08x\n",
+           seq, g_r151_force_count, g_r151_readfail_count,
+           (void *)hook_addr, info.protection, info.max_protection, info.share_mode,
+           w[0], w[1], w[2]);
+  if (!lost_r && !lost_x) return;
 
   /* [R148 真修] inline hook 跳板页必须同时具备 R+X：缺 X 无法取指，缺 R 无法读跳板内嵌
      literal(ldr x17,[pc,#8])。R147 只补 X，漏了 execute-only(--X) 的 R 位。 */
-  bool lost_r = !(info.protection & VM_PROT_READ);
-  bool lost_x = !(info.protection & VM_PROT_EXECUTE);
-  if (!lost_r && !lost_x) return;
-  ERROR_LOG("[R148] hook=%p page=%p lostR=%d lostX=%d prot=0x%x -> force RRX",
-            (void *)hook_addr, (void *)page, lost_r, lost_x, info.protection);
+  __sync_add_and_fetch(&g_r151_force_count, 1);
   vm_prot_t want = (vm_prot_t)(info.max_protection | VM_PROT_READ | VM_PROT_EXECUTE);
-  kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, want);
-  if (kr != KERN_SUCCESS)
-    kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false,
-                         (vm_prot_t)info.max_protection);
-  if (kr != KERN_SUCCESS)
-    ERROR_LOG("[R148] force RRX failed: %s", mach_error_string(kr));
+  /* [R151 真修] mach_vm_protect 会改代码页页表项 —— R148 放在冻结窗口外，
+     后台线程在 protect 瞬间取指即 SIGBUS(真机 R148/R149: 0x119151d88/0x114209d88,
+     均 hook target 密集页)。现包进 R146ThreadFreeze 微秒窗口，与 remap/vm_protect 同保护。 */
+  {
+    R146ThreadFreeze r151_freeze;
+    kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, want);
+    if (kr != KERN_SUCCESS)
+      kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false,
+                           (vm_prot_t)info.max_protection);
+  }
+  if (kr != KERN_SUCCESS && do_log)
+    printf("[R151] force RRX failed: %s\n", mach_error_string(kr));
 }
 #endif
 
