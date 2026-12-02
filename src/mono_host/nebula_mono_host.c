@@ -2603,6 +2603,30 @@ static void *neb_exc_loop(void *arg)
                     (int)msg.exc, (unsigned long)fa, fdesc,
                     (unsigned long)fp, pdesc,
                     g_last_step ? g_last_step : "(null)", rss_mb());
+            /* [R156] 抓 fault 页真实 protection/max/share/R/X —— 直击后台线程 SIGBUS 崩页权限。
+               用 fa(EXC_BAD_ACCESS 的故障虚拟地址)定位页；vm_region_64 不依赖页当前可读。 */
+            if (fa) {
+                long ps156 = sysconf(_SC_PAGESIZE);
+                if (ps156 <= 0) ps156 = 16384;
+                vm_address_t pg156 = (vm_address_t)(fa & ~((uintptr_t)ps156 - 1));
+                vm_address_t a156 = pg156;
+                vm_size_t sz156 = 0;
+                vm_region_basic_info_data_64_t bi156;
+                mach_msg_type_number_t cnt156 = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t obj156 = MACH_PORT_NULL;
+                kern_return_t kr156 = vm_region_64(mach_task_self(), &a156, &sz156,
+                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi156, &cnt156, &obj156);
+                if (kr156 == KERN_SUCCESS && a156 == pg156)
+                    fprintf(g_logfp,
+                            "   [R156] fault页=%p prot=0x%x max=0x%x share=%d R=%d W=%d X=%d\n",
+                            (void *)(uintptr_t)pg156, bi156.protection, bi156.max_protection,
+                            bi156.shared, !!(bi156.protection & VM_PROT_READ),
+                            !!(bi156.protection & VM_PROT_WRITE),
+                            !!(bi156.protection & VM_PROT_EXECUTE));
+                else
+                    fprintf(g_logfp, "   [R156] fault页=%p vm_region_64失败 kr=%d\n",
+                            (void *)(uintptr_t)pg156, (int)kr156);
+            }
             fflush(g_logfp);
         }
         if (g_neb_log)
@@ -2626,11 +2650,21 @@ static void neb_install_mach_trap(void)
     if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
     kr = mach_port_insert_right(mach_task_self(), g_neb_exc_port, g_neb_exc_port, MACH_MSG_TYPE_MAKE_SEND);
     if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
-    /* 只在本线程（boot 线程，崩点所在）装 thread 级端口，避免覆盖 StikDebug 的 task 端口 */
-    kr = thread_set_exception_ports(mach_thread_self(),
-                                    EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
-                                    g_neb_exc_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
-    if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
+    /* [R156] 真机 R155 铁证：崩溃在【后台 _pthread_start 线程】(native stacktrace 显示)，
+       thread 级端口只装在 boot 线程 -> [mach-exc]/[R152] fault页 从没打出，40 轮抓不到崩页权限。
+       本设备 pthread_jit_write_protected_supported_np=1（靠 pthread_jit_write_protect_np 放行 JIT，
+       不依赖 mach 异常端口），故改用 task 级端口覆盖【所有线程含后建后台线程】。
+       mon 不在 mach 层拦截，收到 EXC_BAD_ACCESS 后回 KERN_FAILURE 让内核照常转 signal 给 mono。 */
+    kr = task_set_exception_ports(mach_task_self(),
+                                  EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
+                                  g_neb_exc_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
+    if (kr != KERN_SUCCESS) {
+        /* task 级失败则回退 boot 线程级（旧行为，不比原来差） */
+        kr = thread_set_exception_ports(mach_thread_self(),
+                                        EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
+                                        g_neb_exc_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
+        if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
+    }
     pthread_t t;
     if (pthread_create(&t, NULL, neb_exc_loop, (void *)(uintptr_t)g_neb_exc_port) == 0)
         pthread_detach(t);
@@ -3935,6 +3969,10 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r155] 真根因：vm_region/mach_vm_region 的 protection 字段【不反映】APRR execute-only 硬件真状态——字段读回0x5(R+X)仍可能是硬件 execute-only。R154实测 xonly=0、R151 force=0 全是该字段假象，从不是『没有execute-only页』。R148 的 if(!lost_r&&!lost_x)return 用同一字段判断，恒false→40轮从未真正补过R。\\n");
         hlog("[host][r155] 修法(0降级·不碰DLL·跨版本/设备/iOS)：①DobbyCodePatch 的 nebula_r148_ensure_rrx 去掉字段早退，无条件 mach_vm_protect 跳板页成 max|R|X(已RX为no-op·execute-only被强制恢复可读)；②host 的 nebula_r154 扫描去掉 has_r 判断，对所有 has_x region 无条件 re-protect R+X。不再信 protection 字段。\\n");
         hlog("[host][r155] 真机验收：boot出现本banner；PatchAll跑满seq≈160；不再SIGBUS/SIGSEGV于0x...d88/BAFC；进大厅+有音乐；[R151-DIAG] 里 force 计数可>0(证明真的补了R)。\\n");
+        hlog("[host][r156] ===== R156 纯诊断：mach 异常端口升级 task 级 + fault 页权限取证（R155 补R生效仍崩） =====\\n");
+        hlog("[host][r156] 真机 R155(BUILD=353fa79)铁证：force=0→force=99(无条件补R真生效)、[R154]汇总 regions=1874 xonly=20 fixed=20(补了20页)，但【仍 SIGBUS 于 0x116905d88】——与R149同一d88崩点。R154补的页全在0x102/0x108/0x114/0x14a/0x155/0x158段(mono JIT/heap)，崩溃页0x1169xxxx(UnityFramework __TEXT)从没被补过、也不在dual-map记录里。execute-only补R这条路够不到崩页。\\n");
+        hlog("[host][r156] 盲区根因：mach 异常端口只装 boot 线程(thread_set_exception_ports(mach_thread_self()))，但 native stacktrace 显示崩溃在后台 _pthread_start 线程——[mach-exc]/[R152] fault页 40轮从没打出。本设备 pthread_jit_write_protect_supported_np=1(JIT靠pthread_jit_write_protect_np放行,不依赖mach端口)。\\n");
+        hlog("[host][r156] 修法(纯诊断·零hook行为改变)：①task_set_exception_ports 装 task 级端口覆盖所有线程含后建后台线程(失败回退boot线程级)；②neb_exc_loop 收到 EXC_BAD_ACCESS 时用 fa(fault虚拟地址)vm_region_64 读该页 prot/max/share/R/W/X 打 [R156] fault页行。下次真机一次定位崩页权限。\\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
