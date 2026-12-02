@@ -3005,6 +3005,38 @@ static void neb_r160_clear_cs_hard(void)
 #endif
 }
 
+/* [R162] 调试器代写（brk #0x70）全局开关 —— 定义给 Dobby 的 code-patch-tool-darwin.o 引用。
+ *
+ * 背景：iOS 18.4+ TXM 堵 "non-debugger initiated debug mapping"，app 自己写签名
+ * __TEXT 全崩（R157/158/159）。Geode SDK 在 iOS 26 量产验证的正解：app 发 brk #0x70
+ * 陷入调试器，由 debugserver（持 com.apple.private.cs.debugger）用 GDB M 命令写内存，
+ * 写的是调试器、TXM 放行、页权限全程不变（RX 保持 RX），无 prot=0 死页。
+ *
+ * 开关语义（0 降级 / 0 新崩溃面）：
+ *   - 只有玩家显式设 NEBULA_BRK=1（表示已在 StikDebug 挂载 Geode.js 同款 brk handler
+ *     脚本）时才置 1，Dobby 走 brk 代写路径。
+ *   - 未设 => 保持 0，Dobby 走 R158/R159 原有路径，行为与旧版完全一致。
+ *   绝不自动探测：探测性 brk 若 handler 未挂载会直接 EXC_BREAKPOINT 崩溃，风险不可接受。
+ */
+#if TARGET_OS_IPHONE && defined(__APPLE__)
+int nebula_brk_enabled = 0;
+
+static void neb_r162_init_brk(void)
+{
+    const char *e = getenv("NEBULA_BRK");
+    if (e && *e == '1') {
+        nebula_brk_enabled = 1;
+        hlog("[host][r162] ★ brk #0x70 调试器代写已启用（NEBULA_BRK=1）—— "
+             "DobbyCodePatch 将发 brk #0x70，由 StikDebug Geode.js 脚本写回签名页；"
+             "确认脚本已挂载，否则第一个 hook 会 EXC_BREAKPOINT。");
+    } else {
+        hlog("[host][r162] brk 代写未启用（NEBULA_BRK 未设）—— Dobby 走 R158/R159 原有写页路径");
+    }
+}
+#else
+/* 非 iOS：Dobby 的 brk 分支不编译，符号无需定义 */
+#endif
+
 // 返回 1 = JIT 已就绪；返回 0 = 超时仍未就绪（调用方应优雅退出，别硬崩）。
 static int nebula_wait_for_jit(void) {
     int wait = 60;   // 秒；可用 NEBULA_JIT_WAIT 覆盖。放宽到 60s，给用户充足时间
@@ -4397,6 +4429,11 @@ static void *boot_thread_impl(void *arg) {
        必须在 mono_jit_init 之前：Dobby/Ill2CppInterop 的 inline hook 在 PatchAll
        阶段才写签名页，标志位需在那之前就位。纯诊断+解锁，失败零影响。 */
     neb_r160_clear_cs_hard();
+    /* [R162] brk 代写开关必须在 mono_jit_init / PatchAll 之前就位（Dobby inline hook
+       在 PatchAll 阶段才触发，标志需在那之前设好）。纯开关，失败零影响。 */
+#if TARGET_OS_IPHONE && defined(__APPLE__)
+    neb_r162_init_brk();
+#endif
     MonoDomain *domain = mono_jit_init("NebulaHost");
     if (!domain) { hlog("[host] !! mono_jit_init failed"); free(dir); return NULL; }
     g_mono_ready = 1;   // 看门狗自此起可安全 GC

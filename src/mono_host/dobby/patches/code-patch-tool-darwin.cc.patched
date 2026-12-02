@@ -41,6 +41,24 @@ static bool nebula_vm_read_page(void *src, void *dst, vm_size_t len) {
   vm_deallocate(mach_task_self(), data, out);
   return true;
 }
+
+/* [R162 NEBULA iOS] 调试器代写的内核陷入原语 ----------------------------------------
+   原理（Geode SDK 在 iOS 26 上已量产验证）：
+     app 自己无权写签名 __TEXT（18.4+ TXM 堵 "non-debugger initiated debug mapping"，
+     R157/158/159 vm_write/vm_protect/remap 全崩）。正解是 app 发 brk #0x70 陷入调试器，
+     由持有 com.apple.private.cs.debugger entitlement 的 debugserver 用 GDB RSP 的 M 命令
+     写目标进程内存 —— 发起者是调试器，TXM 放行，且页权限全程不变（RX 写进去仍是 RX），
+     不产生 prot=0 死页、不触发 SIGBUS。
+
+   参数走 AAPCS64 前三个整数寄存器：x0=dest, x1=src, x2=bytes。
+   naked + noinline + optnone 保证没有 prologue 动寄存器，参数原样递给 brk 异常处理器。
+   StikDebug 脚本（Geode.js 同款）捕获 brk #0x70 后：读 x0/x1/x2 → send_command("M<dest>,<n>:<hex>")
+   → P20=pc+4 跳过 brk → 继续。 */
+__attribute__((noinline, optnone, naked))
+static void nebula_break_write(void *dest, void *src, size_t bytes) {
+  __asm__ volatile("brk #0x70\n"
+                   "ret\n");
+}
 #endif
 
 /* [R146 NEBULA iOS] 根治 SIGBUS：DobbyCodePatch 上游 remap 分支用
@@ -225,6 +243,34 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
 
   auto self_task = mach_task_self();
   kern_return_t kr;
+
+  /* [R162 调试器代写·首选路径·0降级] ----------------------------------------------
+     不再由 app 自己写签名页（R157/158/159 全崩）。改为：把 buffer 拷到调用方提供的
+     可写负载区，发 brk #0x70 陷入调试器，由 debugserver 用 GDB M 命令写回 address。
+     写内存的是调试器（持 com.apple.private.cs.debugger），TXM 放行；
+     且全程不改 address 所在页的 protection（RX 保持 RX），无 prot=0 死页、无 SIGBUS。
+
+     启用条件：只有 host 在启动时确认「StikDebug Geode.js 脚本已挂载 + brk handler 生效」
+     才把 nebula_brk_enabled 置 1。未挂载则走下面 R158/R159 原有路径，行为与旧版一致，
+     不引入新崩溃面。这样：玩家照旧开 JIT 也能玩（原路径），挂了脚本的走真修路径。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+  extern int nebula_brk_enabled;
+  if (nebula_brk_enabled) {
+    const size_t kBrkChunk = 0x4000;  /* 16KB，对齐 Geode.js 的 CHUNK_SIZE，避免大块卡死 */
+    const uint8_t *src = buffer;
+    addr_t dst = (addr_t)address;
+    uint32_t left = buffer_size;
+    while (left > 0) {
+      size_t n = left > kBrkChunk ? kBrkChunk : (size_t)left;
+      nebula_break_write((void *)dst, (void *)src, n);
+      src += n;
+      dst += n;
+      left -= (uint32_t)n;
+    }
+    ClearCache(address, (void *)((addr_t)address + buffer_size));
+    return 0;
+  }
+#endif
 
   /* [R158 自适应写页·跨设备/跨iOS版本/0降级] ------------------------------------
      45 轮铁证：崩溃页 0x141a89d88(UnityFramework __TEXT 签名页, 聚集 XREF hook target)
