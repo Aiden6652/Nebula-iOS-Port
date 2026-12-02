@@ -26,6 +26,11 @@
 #include <pthread.h>
 #include <dirent.h>
 #include <sys/stat.h>    // mkdir（BepInEx 可写根目录）
+#include <sys/sysctl.h>  // R162b: P_TRACED 检测调试器 attach
+#include <sys/proc.h>    // R162b: P_TRACED
+#ifndef P_TRACED
+#define P_TRACED 0x00000800   // XNU 标准值，头文件未暴露时兜底
+#endif
 #include <strings.h>    // strcasecmp
 #include <errno.h>      // EEXIST（R47 配置目录幂等创建）
 
@@ -3012,26 +3017,52 @@ static void neb_r160_clear_cs_hard(void)
  * 陷入调试器，由 debugserver（持 com.apple.private.cs.debugger）用 GDB M 命令写内存，
  * 写的是调试器、TXM 放行、页权限全程不变（RX 保持 RX），无 prot=0 死页。
  *
- * 开关语义（0 降级 / 0 新崩溃面）：
- *   - 只有玩家显式设 NEBULA_BRK=1（表示已在 StikDebug 挂载 Geode.js 同款 brk handler
- *     脚本）时才置 1，Dobby 走 brk 代写路径。
- *   - 未设 => 保持 0，Dobby 走 R158/R159 原有路径，行为与旧版完全一致。
- *   绝不自动探测：探测性 brk 若 handler 未挂载会直接 EXC_BREAKPOINT 崩溃，风险不可接受。
+ * 开关语义（R162b 自动化 / 0 降级 / 0 新崩溃面）：
+ *   - 自动检测：进程被调试器 attach（P_TRACED）=> 认为玩家是用 StikDebug
+ *     "Enable JIT and run script" 启动的，脚本已挂载 => 自动启用 brk。
+ *     玩家无需设任何环境变量，点 AU 图标（或 StikDebug 里 Enable JIT）即全自动。
+ *   - 未被 attach => 保持 0，Dobby 走 R158/R159 原有路径，行为与旧版完全一致。
+ *     （直接点图标普通启动、没脚本接 brk 的情况绝不会发 brk，不会 EXC_BREAKPOINT。）
+ *   - 逃生覆盖：NEBULA_BRK=0 强制关、NEBULA_BRK=1 强制开（排障用，正常不用设）。
+ *   为什么可以自动：P_TRACED 是内核对"本进程正被 ptrace attach"的如实反映，
+ *   探测它不发射任何异常/信号，跟"探测性 brk"完全不同，无崩溃风险。
  */
 #if TARGET_OS_IPHONE && defined(__APPLE__)
 int nebula_brk_enabled = 0;
 
+static int neb_r162_is_attached(void)
+{
+    struct kinfo_proc info;
+    memset(&info, 0, sizeof(info));
+    size_t len = sizeof(info);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
+    if (sysctl(mib, 4, &info, &len, NULL, 0) == 0 && len > 0)
+        return (info.kp_proc.p_flag & P_TRACED) ? 1 : 0;
+    return 0;
+}
+
 static void neb_r162_init_brk(void)
 {
     const char *e = getenv("NEBULA_BRK");
+    if (e && *e == '0') {
+        nebula_brk_enabled = 0;
+        hlog("[host][r162] brk 代写被强制关闭（NEBULA_BRK=0）—— Dobby 走 R158/R159 原有写页路径");
+        return;
+    }
     if (e && *e == '1') {
         nebula_brk_enabled = 1;
-        hlog("[host][r162] ★ brk #0x70 调试器代写已启用（NEBULA_BRK=1）—— "
-             "DobbyCodePatch 将发 brk #0x70，由 StikDebug Geode.js 脚本写回签名页；"
-             "确认脚本已挂载，否则第一个 hook 会 EXC_BREAKPOINT。");
-    } else {
-        hlog("[host][r162] brk 代写未启用（NEBULA_BRK 未设）—— Dobby 走 R158/R159 原有写页路径");
+        hlog("[host][r162] ★ brk #0x70 调试器代写已强制启用（NEBULA_BRK=1）");
+        return;
     }
+    /* 默认：按 P_TRACED 自动判定，无需任何手动设置 */
+    int attached = neb_r162_is_attached();
+    nebula_brk_enabled = attached ? 1 : 0;
+    if (attached)
+        hlog("[host][r162] ★ brk #0x70 调试器代写已自动启用（检测到 P_TRACED，"
+             "StikDebug 脚本已 attach）—— 玩家无需设环境变量，全自动");
+    else
+        hlog("[host][r162] brk 代写未启用（未被调试器 attach）—— Dobby 走 R158/R159 原有写页路径；"
+             "用 StikDebug \"Enable JIT and run script\" 启动本 App 即自动启用");
 }
 #else
 /* 非 iOS：Dobby 的 brk 分支不编译，符号无需定义 */
