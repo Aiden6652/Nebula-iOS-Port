@@ -99,6 +99,19 @@ extern kern_return_t vm_region_64(vm_map_t target_task,
 #ifndef CS_DEBUGGED
 #define CS_DEBUGGED 0x10000000   // 进程被调试器附加 → 内核授予 JIT 能力
 #endif
+// [R160] codesign 标志位：CS_HARD 内核语义 = "fail the mapping operation so the
+// process stays valid"（xnu bsd/kern/kern_cs.c cs_invalid_page）。置位时写签名
+// __TEXT 页 → 内核拒绝映射 → 页 prot=0/max=0 → 后台线程取指 SIGBUS。这正是
+// 159 轮真机崩页恒 prot=0 的根因：本进程 csflags=0x32003005 里 CS_DEBUGGED=1
+// 但 CS_HARD=1（CS_KILL=0）。CS_DEBUGGED 只管"不杀进程"，管不了 CS_HARD 的
+// 拒绝映射。PT_TRACE_ME 会同时清 CS_HARD/CS_KILL 并置 CS_DEBUGGED（Saagar Jha
+// 2020 JIT 技法 + xnu mach_process.c ptrace traced() 实证）。
+#ifndef CS_HARD
+#define CS_HARD 0x00000100
+#endif
+#ifndef CS_KILL
+#define CS_KILL 0x00000200
+#endif
 
 // [Nebula iOS] JIT 内存路线（2026-10-25 多轮实测定案，详见 nebula_jit_smoke 注释）：
 //  · pthread_jit_write_protect_np 在 iOS 官方不导出（Apple 文档明言），dlsym 全路 NULL。
@@ -2912,6 +2925,86 @@ static int nebula_have_jit(void) {
 #endif
 }
 
+/* [R160] 用 PT_TRACE_ME 清掉 CS_HARD —— 纯运行时、不改 IPA、不改模组、不分发。
+ * 根因（xnu kern_cs.c cs_invalid_page 源码实证）：
+ *   if (flags & CS_HARD) retval = 1;   // 拒绝映射，页留在 prot=0 → 取指 SIGBUS
+ * 本进程 csflags=0x32003005：CS_DEBUGGED(0x10000000)=1 但 CS_HARD(0x100)=1。
+ * 159 轮所有写签名页失败（remap/inplace/vm_write）根源都是 CS_HARD 这一位：
+ * CS_DEBUGGED 只保证"代码签名失效不杀进程"，不保证"允许加载无效页"——后者
+ * 由 CS_HARD 控制。Saagar Jha 的越狱外 JIT 技法证明 ptrace(PT_TRACE_ME) 会让
+ * 内核清 CS_HARD+CS_KILL 并置 CS_DEBUGGED（mach_process.c traced()）。
+ *
+ * 安全约束（避免 PT_TRACE_ME 的著名坑：traced 进程收信号会停住且 launchd 无法
+ * 恢复 → 整机挂死）：必须配套 PT_SIGEXC，把信号转成 Mach 异常，由已有 task 级
+ * 异常端口 handler（neb_install_mach_trap，回 KERN_FAILURE 转发给 mono）接管。
+ *
+ * 幂等 + 可回退：CS_HARD 未置位则完全不动；NEBULA_R160=0 可整体关闭；
+ * ptrace 解析失败/调用失败则原样继续，零行为改变。 */
+static void neb_r160_clear_cs_hard(void)
+{
+#if TARGET_OS_IPHONE && defined(__APPLE__)
+    const char *off = getenv("NEBULA_R160");
+    if (off && *off == '0') { hlog("[host][r160] 已由 NEBULA_R160=0 关闭"); return; }
+
+    int before = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &before, sizeof(before)) != 0) {
+        hlog("[host][r160] csops 读 flags 失败，跳过"); return;
+    }
+    hlog("[host][r160] 进入 csflags=0x%x CS_HARD=%d CS_KILL=%d CS_DEBUGGED=%d",
+         before, !!(before & CS_HARD), !!(before & CS_KILL), !!(before & CS_DEBUGGED));
+
+    if (!(before & CS_HARD)) {
+        hlog("[host][r160] CS_HARD 未置位，签名页本就允许映射，无需动作"); return;
+    }
+
+    // ptrace 不在 iOS SDK 头文件里，但 libSystem 真实导出；前向声明 + dlsym。
+    typedef int (*ptrace_fn)(int, pid_t, void *, int);
+    ptrace_fn pf = (ptrace_fn)dlsym(RTLD_DEFAULT, "ptrace");
+    if (!pf) { hlog("[host][r160] dlsym(ptrace)=NULL，跳过"); return; }
+
+#define PT_TRACE_ME 0
+#define PT_SIGEXC  12
+    int r1 = pf(PT_TRACE_ME, 0, NULL, 0);
+    int r2 = pf(PT_SIGEXC, 0, NULL, 0);
+
+    int after = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &after, sizeof(after)) == 0) {
+        hlog("[host][r160] ptrace(TRACE_ME)=%d (SIGEXC)=%d csflags=0x%x->0x%x "
+             "CS_HARD=%d->%d CS_KILL=%d->%d CS_DEBUGGED=%d->%d",
+             r1, r2, before, after,
+             !!(before & CS_HARD),  !!(after & CS_HARD),
+             !!(before & CS_KILL),  !!(after & CS_KILL),
+             !!(before & CS_DEBUGGED), !!(after & CS_DEBUGGED));
+        if (!(after & CS_HARD))
+            hlog("[host][r160] ★ CS_HARD 已清除 —— 签名 __TEXT 页现在可写，Dobby inline hook 应不再 prot=0");
+        else
+            hlog("[host][r160] !! CS_HARD 仍在（iOS 18.4+/26 内核可能已堵 PT_TRACE_ME），维持原行为");
+    }
+
+    /* PT_SIGEXC 把信号转成 EXC_SOFTWARE Mach 异常。traced 进程若收信号而无
+       EXC_SOFTWARE handler，launchd 不知被 trace → 进程停住 → 整机挂死（Saagar
+       Jha 明确警告）。这里装专用端口 + 复用 neb_exc_loop(回 KERN_FAILURE 转发)，
+       兜住从 PT_TRACE_ME 到 mono handler 装好之间的整段窗口。 */
+    if (r2 == 0) {
+        mach_port_t sw_port = MACH_PORT_NULL;
+        kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &sw_port);
+        if (kr == KERN_SUCCESS) {
+            mach_port_insert_right(mach_task_self(), sw_port, sw_port, MACH_MSG_TYPE_MAKE_SEND);
+            kr = task_set_exception_ports(mach_task_self(), EXC_MASK_SOFTWARE,
+                                          sw_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
+            if (kr == KERN_SUCCESS) {
+                pthread_t t;
+                if (pthread_create(&t, NULL, neb_exc_loop, (void *)(uintptr_t)sw_port) == 0)
+                    pthread_detach(t);
+                hlog("[host][r160] EXC_SOFTWARE handler 已装（防 traced 进程收信号挂死）");
+            } else {
+                hlog("[host][r160] !! task_set_exception_ports(SOFTWARE)失败 kr=%d", (int)kr);
+            }
+        }
+    }
+#endif
+}
+
 // 返回 1 = JIT 已就绪；返回 0 = 超时仍未就绪（调用方应优雅退出，别硬崩）。
 static int nebula_wait_for_jit(void) {
     int wait = 60;   // 秒；可用 NEBULA_JIT_WAIT 覆盖。放宽到 60s，给用户充足时间
@@ -4055,6 +4148,7 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r158] 事实(静态+芯片文档)：崩溃页 0x141a89d88=UnityFramework __TEXT 签名页(聚集6+XREF target但PC不等于任何target),从不在host dual-map 840条记录里。R146冻结/R157强制remap均崩同一d88。硬件:APRR自A11引入(比TXM的A15早),故A11+含M4的CS_DEBUGGED只能RW↔RX翻转、不能真RWX;仅A10-可RWX。\\n");
         hlog("[host][r158] 修法1(跨设备/跨iOS版本/0降级·不碰DLL)：DobbyCodePatch写页运行时自适应——优先 vm_write(debugserver原语,CS_DEBUGGED放行,不改页表项,后台线程取指不受影响,跨StikDebug/TrollStore与iOS 18.4+/26),vm_read读回逐字节校验;失败自动回退remap。修法2(纯诊断零行为改变)：mono_jit_init之后链式覆盖SIGBUS/SIGSEGV handler,崩溃先打[R158] fault页prot/max/R/W/X再转发mono原handler。\\n");
         hlog("[host][r158] 真机验收：boot出现本banner；[R158] vm_write直写成功 打点=写页走通用路径；若仍崩则必见 [R158] fault页=0x... prot=0x.. R/W/X=... ——据此一次定性;进 NOS 大厅+背景音乐;PatchAll seq≈160。\\n");
+        hlog("[host][r160] ★根因终定性(xnu kern_cs.c实证)：csflags=0x32003005 里 CS_DEBUGGED=1 但 CS_HARD=1；cs_invalid_page 对 CS_HARD 页直接拒绝映射(retval=1)→页prot=0→取指SIGBUS。CS_DEBUGGED 只管不杀进程，管不了 CS_HARD。修法：mono_jit_init 前 ptrace(PT_TRACE_ME)+PT_SIGEXC 清 CS_HARD/CS_KILL，纯运行时不改IPA/模组/不分发/玩家零感知。真机验收：看 [host][r160] csflags=0x...->0x... CS_HARD=1->0 且进大厅+音乐+PatchAll跑满。若 CS_HARD 仍在=iOS18.4+已堵此法，NEBULA_R160=0 可退。\\n");
         hlog("[host][r159] ===== R159 0降级真修：签名/只读页禁用 remap（R157强制remap制造 prot=0 死页）=====\\n");
         hlog("[host][r159] 真机 R158(BUILD=859386f6b85f)定性铁证：[R158] vm_write 不可用(wr=1=KERN_INVALID_ADDRESS)→修法全程未生效→158 hook 全回退 remap；崩页 0x118dfc000 prot=0x0 max=0x0 R/W/X=0 sig=10，IP 0x118dffafc=XREF target t0(code=0x118d9d0e4)。内核源码实证(xnu vm_user.c/vm_map.c)：vm_write→mach_vm_write→vm_map_copy_overwrite，对不可覆写签名页返回 KERN_PROTECTION_FAILURE 且 OVERWRITE 先拆页表项失败不回填→prot=0 死页；vm_address_t 在 arm64 是64位非截断。\\n");
         hlog("[host][r159] 修法(0降级·跨版本/设备/iOS·只改Dobby源码patch)：is_enable_remap 由 R157 强制=1 改为按页可写性分流——max_prot 含 W 的可写 JIT 页走 remap；只读/签名 __TEXT 页(max 无 W)走 else 原地 vm_protect(RW|COPY)+memcpy+恢复 orig_prot(R+X)，全程包 R146 冻结窗口，末尾 ensure_rrx 兜底补 R|X。签名页不再被 OVERWRITE 清成 prot=0；不碰模组DLL、保留PC联机。\\n");
@@ -4299,6 +4393,10 @@ static void *boot_thread_impl(void *arg) {
         if (csops(getpid(), CS_OPS_STATUS, &f2, sizeof(f2)) == 0)
             hlog("[host] init 前 csflags=0x%x CS_DEBUGGED=%d", f2, (f2 & CS_DEBUGGED) ? 1 : 0);
     }
+    /* [R160] 在 init 前用 PT_TRACE_ME 清 CS_HARD（签名页可写的关键位）。
+       必须在 mono_jit_init 之前：Dobby/Ill2CppInterop 的 inline hook 在 PatchAll
+       阶段才写签名页，标志位需在那之前就位。纯诊断+解锁，失败零影响。 */
+    neb_r160_clear_cs_hard();
     MonoDomain *domain = mono_jit_init("NebulaHost");
     if (!domain) { hlog("[host] !! mono_jit_init failed"); free(dir); return NULL; }
     g_mono_ready = 1;   // 看门狗自此起可安全 GC
