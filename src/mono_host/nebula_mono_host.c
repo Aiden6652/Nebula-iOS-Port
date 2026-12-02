@@ -2547,6 +2547,71 @@ static void neb_install_trap(void)
         sigaction(sigs[i], &sa, NULL);
 }
 
+/* [R158 链式 SIGBUS 诊断] --------------------------------------------------------
+   mono_jit_init 内部会装自家的 SIGSEGV/SIGBUS handler，覆盖 neb_jit_trap —— 这就是
+   45 轮 fault 页权限从没打出的根因。本函数在 mono_jit_init 【之后】调用：先保存
+   mono 的 handler，换成 r158 诊断 handler。诊断 handler 在崩溃现场先读 fault 页的
+   prot/max/share/R/W/X 打印 [R158] 行，再链式调用保存的 mono handler —— 保持 mono
+   的 native stacktrace 报告一字不变，零行为改变、只多一行取证。 */
+static struct sigaction g_r158_old_segv;
+static struct sigaction g_r158_old_bus;
+static int g_r158_chain_installed = 0;
+
+static void neb_r158_chained_handler(int sig, siginfo_t *si, void *ucv)
+{
+    /* 先取证：fault 页真实权限。si_addr 对 SIGBUS/SIGSEGV 是故障虚拟地址。 */
+    uintptr_t fa = si ? (uintptr_t)si->si_addr : 0;
+    if (g_logfp && fa) {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) ps = 16384;
+        vm_address_t pg = (vm_address_t)(fa & ~((uintptr_t)ps - 1));
+        vm_address_t a = pg;
+        vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t bi;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz,
+                             VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj);
+        if (kr == KERN_SUCCESS && a == pg)
+            fprintf(g_logfp,
+                    "[R158] fault页=0x%lx prot=0x%x max=0x%x share=%d R=%d W=%d X=%d sig=%d\n",
+                    (unsigned long)pg, bi.protection, bi.max_protection, bi.shared,
+                    !!(bi.protection & VM_PROT_READ), !!(bi.protection & VM_PROT_WRITE),
+                    !!(bi.protection & VM_PROT_EXECUTE), sig);
+        else
+            fprintf(g_logfp, "[R158] fault页=0x%lx vm_region_64 失败 kr=%d\n",
+                    (unsigned long)pg, (int)kr);
+        fflush(g_logfp);
+    }
+    /* 链式：转给 mono 原 handler，保持其 native stacktrace 报告不变。 */
+    struct sigaction *old = (sig == SIGBUS) ? &g_r158_old_bus : &g_r158_old_segv;
+    if (old->sa_flags & SA_SIGINFO) {
+        if (old->sa_sigaction) old->sa_sigaction(sig, si, ucv);
+    } else if (old->sa_handler && old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
+        old->sa_handler(sig);
+    } else {
+        struct sigaction d; memset(&d, 0, sizeof(d));
+        d.sa_handler = SIG_DFL; sigaction(sig, &d, NULL); raise(sig);
+    }
+}
+
+static void neb_r158_install_chained(void)
+{
+    if (g_r158_chain_installed) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = neb_r158_chained_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    /* 保存 mono 的 handler，再装我们的（SIGBUS 是崩溃信号；SIGSEGV 一并覆盖） */
+    sigaction(SIGBUS, NULL, &g_r158_old_bus);
+    sigaction(SIGSEGV, NULL, &g_r158_old_segv);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+    g_r158_chain_installed = 1;
+    hlog("[host][r158] 链式SIGBUS诊断已装(保存mono handler,崩溃先打[R158] fault页再转发)");
+}
+
 /* —— [第十五轮] thread 级 mach 异常端口：先于 BSD signal 抓取真实 fault 地址 ——
  * 背景：mono 在 mono_jit_init 内部装了自家的 SIGSEGV handler，覆盖了我们第十二轮的
  * SA_SIGINFO trap，导致 si_addr（真实故障地址）抓不到。BSD signal 改不了这个顺序，
@@ -3977,6 +4042,10 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r157] 根因(日志静态定位·不依赖抓系统日志)：崩溃页 0x116905000 = UnityFramework __TEXT 已签名页(max=5/share=2)，聚集 6+ XREF hook target(0x116904248/0x1169047C0/0x1169048E8/0x116907AFC...)。code-patch-tool-darwin.cc 的 is_enable_remap 判断 (orig_max_prot!=5 && share!=2) 把签名页判为0 -> else 分支原地 vm_protect(RW|COPY)+memcpy 改写已签名页 -> 签名 hash 失效 -> 后台 Unity pthread 执行该页 SIGBUS + Memory around PC 空白。45轮修复全在 JIT 页(max=7/share=1 走 remap)，从未覆盖签名页原地写路径。\\n");
         hlog("[host][r157] 修法：is_enable_remap 强制=1 —— 所有页(含签名 __TEXT)走 remap 匿名副本写+mach_vm_remap 覆盖，原签名页从不被原地改写。0降级·不碰DLL·保留PC联机。\\n");
         hlog("[host][r157] 真机验收：boot 出现本 banner + [R157] force remap 打点；不再 SIGBUS 于 0x...d88；进 NOS 大厅 + 背景音乐；PatchAll seq≈160。\\n");
+        hlog("[host][r158] ===== R158 0降级真修+定性：自适应写页(vm_write优先) + 链式SIGBUS诊断 =====\\n");
+        hlog("[host][r158] 事实(静态+芯片文档)：崩溃页 0x141a89d88=UnityFramework __TEXT 签名页(聚集6+XREF target但PC不等于任何target),从不在host dual-map 840条记录里。R146冻结/R157强制remap均崩同一d88。硬件:APRR自A11引入(比TXM的A15早),故A11+含M4的CS_DEBUGGED只能RW↔RX翻转、不能真RWX;仅A10-可RWX。\\n");
+        hlog("[host][r158] 修法1(跨设备/跨iOS版本/0降级·不碰DLL)：DobbyCodePatch写页运行时自适应——优先 vm_write(debugserver原语,CS_DEBUGGED放行,不改页表项,后台线程取指不受影响,跨StikDebug/TrollStore与iOS 18.4+/26),vm_read读回逐字节校验;失败自动回退remap。修法2(纯诊断零行为改变)：mono_jit_init之后链式覆盖SIGBUS/SIGSEGV handler,崩溃先打[R158] fault页prot/max/R/W/X再转发mono原handler。\\n");
+        hlog("[host][r158] 真机验收：boot出现本banner；[R158] vm_write直写成功 打点=写页走通用路径；若仍崩则必见 [R158] fault页=0x... prot=0x.. R/W/X=... ——据此一次定性;进 NOS 大厅+背景音乐;PatchAll seq≈160。\\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
@@ -4220,6 +4289,9 @@ static void *boot_thread_impl(void *arg) {
     MonoDomain *domain = mono_jit_init("NebulaHost");
     if (!domain) { hlog("[host] !! mono_jit_init failed"); free(dir); return NULL; }
     g_mono_ready = 1;   // 看门狗自此起可安全 GC
+    /* [R158] mono_jit_init 已装自家 SIGBUS/SIGSEGV handler —— 此刻链式覆盖它，
+       崩溃现场先打 fault 页权限再转发回 mono，终结 45 轮 fault 页盲区。 */
+    neb_r158_install_chained();
     // [R63] boot 线程是 mono 主线程，coop 挂起要求线程显式 mono_thread_attach 登记
     // safepoint 状态；否则本线程上轻量分配也易出问题。这里补 boot 线程自身
     // （幂等，mono_jit_init 后调用），对 boot 期的轻量分配（mono_jit_init/程序集加载）有益。

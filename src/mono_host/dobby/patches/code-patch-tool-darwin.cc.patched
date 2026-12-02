@@ -226,6 +226,51 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
   auto self_task = mach_task_self();
   kern_return_t kr;
 
+  /* [R158 自适应写页·跨设备/跨iOS版本/0降级] ------------------------------------
+     45 轮铁证：崩溃页 0x141a89d88(UnityFramework __TEXT 签名页, 聚集 XREF hook target)
+     从不在 host dual-map 记录里,也不是任何一个 target 本身 —— 是 mach_vm_remap
+     (OVERWRITE|FIXED) 换页表项的瞬间,后台线程在该页取指 -> SIGBUS。R146 微秒冻结
+     只缩窗未消除,R157 强制 remap 更糟。
+     真修：优先 vm_write —— debugserver 给被调试进程写内存的原语,CS_DEBUGGED 态下
+     内核放行、不改页表项映射关系,后台线程取指不受影响。跨所有 CS_DEBUGGED 设备
+     (StikDebug/TrollStore)与所有 iOS 版本(含 18.4+/26 堵 mprotect 翻转的版本)。
+     vm_write 写完 vm_read 读回逐字节校验；成功则 ClearCache 后 return 0 跳过下面
+     所有 remap/原地写；失败自动回退原有分支。0 降级:hook 内容/顺序/DLL 一字节不动。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+  static int r158_vmwrite_dead = 0;   /* 一次失败即永久回退,避免每条 hook 都白试 */
+  int r158_done = 0;
+  if (!r158_vmwrite_dead) {
+    vm_offset_t r158_data = 0;
+    mach_msg_type_number_t r158_out = 0;
+    kern_return_t wr = vm_write(self_task, (vm_address_t)address,
+                                (vm_offset_t)(uintptr_t)buffer,
+                                (mach_msg_type_number_t)buffer_size);
+    if (wr == KERN_SUCCESS) {
+      kern_return_t rd = vm_read(self_task, (vm_address_t)address,
+                                 (vm_size_t)buffer_size, &r158_data, &r158_out);
+      if (rd == KERN_SUCCESS && r158_out >= buffer_size &&
+          memcmp((const void *)r158_data, buffer, buffer_size) == 0) {
+        r158_done = 1;
+        static int r158_reported = 0;
+        if (!r158_reported) { r158_reported = 1;
+          printf("[R158] vm_write 直写成功(读回校验通过) @%p size=%u —— 全设备通用写页路径\n",
+                 address, buffer_size); }
+      }
+      if (r158_data) vm_deallocate(self_task, r158_data, r158_out);
+    }
+    if (!r158_done) {
+      static int r158_fail_reported = 0;
+      if (!r158_fail_reported) { r158_fail_reported = 1;
+        printf("[R158] vm_write 不可用(wr=%d),回退 remap 分支 @%p\n", (int)wr, address); }
+      r158_vmwrite_dead = 1;   /* 内核不放行,后续 hook 直接走 remap,不再重试 */
+    }
+  }
+  if (r158_done) {
+    ClearCache(address, (void *)((addr_t)address + buffer_size));
+    return 0;
+  }
+#endif
+
   int orig_prot = 0;
   int orig_max_prot = 0;
   int share_mode = 0;
