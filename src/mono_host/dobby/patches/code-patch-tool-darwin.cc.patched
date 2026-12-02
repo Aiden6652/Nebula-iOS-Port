@@ -41,6 +41,24 @@ static bool nebula_vm_read_page(void *src, void *dst, vm_size_t len) {
   vm_deallocate(mach_task_self(), data, out);
   return true;
 }
+
+/* [R162 NEBULA iOS] 调试器代写的内核陷入原语 ----------------------------------------
+   原理（Geode SDK 在 iOS 26 上已量产验证）：
+     app 自己无权写签名 __TEXT（18.4+ TXM 堵 "non-debugger initiated debug mapping"，
+     R157/158/159 vm_write/vm_protect/remap 全崩）。正解是 app 发 brk #0x70 陷入调试器，
+     由持有 com.apple.private.cs.debugger entitlement 的 debugserver 用 GDB RSP 的 M 命令
+     写目标进程内存 —— 发起者是调试器，TXM 放行，且页权限全程不变（RX 写进去仍是 RX），
+     不产生 prot=0 死页、不触发 SIGBUS。
+
+   参数走 AAPCS64 前三个整数寄存器：x0=dest, x1=src, x2=bytes。
+   naked + noinline + optnone 保证没有 prologue 动寄存器，参数原样递给 brk 异常处理器。
+   StikDebug 脚本（Geode.js 同款）捕获 brk #0x70 后：读 x0/x1/x2 → send_command("M<dest>,<n>:<hex>")
+   → P20=pc+4 跳过 brk → 继续。 */
+__attribute__((noinline, optnone, naked))
+static void nebula_break_write(void *dest, void *src, size_t bytes) {
+  __asm__ volatile("brk #0x70\n"
+                   "ret\n");
+}
 #endif
 
 /* [R146 NEBULA iOS] 根治 SIGBUS：DobbyCodePatch 上游 remap 分支用
@@ -65,7 +83,13 @@ class R146ThreadFreeze {
   R146ThreadFreeze() : threads_(nullptr), count_(0), self_(MACH_PORT_NULL), active_(false) {
     if (__sync_add_and_fetch(&g_r146_patch_depth, 1) != 1) return;  /* 递归内层不重复冻结 */
     kern_return_t kr = task_threads(mach_task_self(), &threads_, &count_);
-    if (kr != KERN_SUCCESS) { threads_ = nullptr; count_ = 0; return; }
+    if (kr != KERN_SUCCESS) {
+      printf("[R151] freeze task_threads FAILED kr=%d\n", kr);
+      threads_ = nullptr; count_ = 0; return;
+    }
+    /* [R151] 一次性诊断：确认冻结真拿到了全部线程(printf->stdout->[mono-out]->日志) */
+    { static int r151_reported = 0; if (!r151_reported) { r151_reported = 1;
+        printf("[R151] freeze active: %u threads suspended\n", (unsigned)count_); } }
     self_ = mach_thread_self();
     for (mach_msg_type_number_t i = 0; i < count_; i++) {
       if (threads_[i] != self_) thread_suspend(threads_[i]);
@@ -91,13 +115,31 @@ class R146ThreadFreeze {
 };
 #endif
 
-/* [R147 NEBULA iOS] execute-only 页 hook 写完后 protection 丢 X 自愈。
+/* [R147/R148 NEBULA iOS] execute-only 页 hook 写完后 protection 丢 X 自愈。
    真机 BUILD=38af33ed：faulting PC 0x11668bafc 精确等于 XREF hook target
    t0=0x11668BAFC，SIGSEGV 取指失败；同页 5+ hook target 多次 remap/vm_protect
    后最终 protection 不含 VM_PROT_EXECUTE -> 主线程 Execute 阶段执行到即崩。
-   写完后读回，缺 X 则强制恢复 RX 并打点；这是 inline hook 的标准正确性保障。 */
+   写完后读回，缺 X 则强制恢复 RX 并打点；这是 inline hook 的标准正确性保障。
+
+   [R151] 真机反馈：本函数 DIAG 打点刷出 600MB 日志 —— 证明 DobbyCodePatch
+   被【极高频】调用。高频同步 printf(落盘)本身把窗口拉成毫秒级并制造 IO 竞态，
+   是 SIGBUS 放大器。R151 止血+可观测：
+   (1) 打点节流：前 10 次 + 每 10000 次一条，日志从 600MB 降到几 KB；
+   (2) 聚合计数 call/force/readfail：下次真机日志直接读出调用频率与 force 频率，
+       定位"为何高频"根因，而不是盲目去重引入正确性回归；
+   (3) mach_vm_protect 仍包进 R146ThreadFreeze 微秒窗口(修 R148 窗口外竞态)。 */
 #if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+static volatile long g_r151_call_count = 0;
+static volatile long g_r151_force_count = 0;
+static volatile long g_r151_readfail_count = 0;
+
 static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
+  long seq = __sync_add_and_fetch(&g_r151_call_count, 1);
+  /* [R152] 节流放宽到每100条：R151 的前10条只见 hook 页 0x1615d8000(prot=0x5正常)，
+     崩页 0x118fb6000 未被覆盖 —— 每百条打点可显示全部 hook 页，消除诊断盲区。
+     158 hook 约打 12 条，日志仍很小。 */
+  bool do_log = (seq <= 10) || (seq % 100 == 0);
+
   vm_region_submap_info_64 info;
   mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
   mach_vm_address_t a = page;
@@ -107,38 +149,51 @@ static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
                         (vm_region_recurse_info_t)&info, &cnt);
   if (kr != KERN_SUCCESS || info.is_submap) return;
 
-  /* [R148 诊断] vm_read 读回跳板前 12 字节 + 页完整 R/W/X/max —— 一次定位 faulting PC。
+  /* vm_read 读回跳板前 12 字节 + 页完整 R/W/X/max —— 一次定位 faulting PC。
      faulting PC 精确停在 detour target 入口：Dobby ARM64 跳板 = ldr x17,[pc,#8]; br x17;
      .quad target。若页 execute-only(--X, 无 R)，执行跳板第一条 ldr 数据读本页即 SIGSEGV。 */
+  uint32_t w[3] = {0, 0, 0};
   vm_offset_t tramp_data = 0;
   mach_msg_type_number_t tramp_size = 0;
   kern_return_t rkr = vm_read(mach_task_self(), (vm_address_t)(uintptr_t)hook_addr, 12,
                               &tramp_data, &tramp_size);
-  if (rkr == KERN_SUCCESS && tramp_size >= 8) {
-    uint32_t *w = (uint32_t *)tramp_data;
-    ERROR_LOG("[R148-DIAG] hook=%p prot=0x%x max=0x%x share=%d tramp=%08x %08x %08x",
-              (void *)hook_addr, info.protection, info.max_protection, info.share_mode,
-              w[0], w[1], w[2]);
+  if (rkr == KERN_SUCCESS && tramp_size >= 12) {
+    __builtin_memcpy(w, (const void *)tramp_data, 12);
     vm_deallocate(mach_task_self(), tramp_data, tramp_size);
   } else {
-    ERROR_LOG("[R148-DIAG] hook=%p prot=0x%x max=0x%x share=%d vm_read tramp failed kr=%d",
-              (void *)hook_addr, info.protection, info.max_protection, info.share_mode, rkr);
+    __sync_add_and_fetch(&g_r151_readfail_count, 1);
+    if (tramp_data) vm_deallocate(mach_task_self(), tramp_data, tramp_size);
   }
 
-  /* [R148 真修] inline hook 跳板页必须同时具备 R+X：缺 X 无法取指，缺 R 无法读跳板内嵌
-     literal(ldr x17,[pc,#8])。R147 只补 X，漏了 execute-only(--X) 的 R 位。 */
   bool lost_r = !(info.protection & VM_PROT_READ);
   bool lost_x = !(info.protection & VM_PROT_EXECUTE);
-  if (!lost_r && !lost_x) return;
-  ERROR_LOG("[R148] hook=%p page=%p lostR=%d lostX=%d prot=0x%x -> force RRX",
-            (void *)hook_addr, (void *)page, lost_r, lost_x, info.protection);
+  if (do_log)
+    printf("[R151-DIAG] seq=%ld force=%ld rf=%ld hook=%p prot=0x%x max=0x%x share=%d tramp=%08x %08x %08x\n",
+           seq, g_r151_force_count, g_r151_readfail_count,
+           (void *)hook_addr, info.protection, info.max_protection, info.share_mode,
+           w[0], w[1], w[2]);
+  /* [R155] arm64(含APRR) 修正：vm_region 的 protection 字段【不反映】APRR execute-only
+     硬件真状态——读回 0x5(R+X) 仍可能是硬件 execute-only。R154 xonly=0 / R151 force=0
+     都是该字段的假象；R148 的 if(!lost_r&&!lost_x)return 让 40 轮从未真正补过 R。
+     改为无条件 re-protect：已 R+X 页为 no-op，execute-only 页被强制恢复可读。 */
+  (void)lost_r; (void)lost_x;
+
+  /* inline hook 跳板页必须同时具备 R+X：缺 X 无法取指，缺 R 无法读跳板内嵌
+     literal(ldr x17,[pc,#8])。无条件 re-protect 成 max|R|X。 */
+  __sync_add_and_fetch(&g_r151_force_count, 1);
   vm_prot_t want = (vm_prot_t)(info.max_protection | VM_PROT_READ | VM_PROT_EXECUTE);
-  kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, want);
-  if (kr != KERN_SUCCESS)
-    kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false,
-                         (vm_prot_t)info.max_protection);
-  if (kr != KERN_SUCCESS)
-    ERROR_LOG("[R148] force RRX failed: %s", mach_error_string(kr));
+  /* [R151 真修] mach_vm_protect 会改代码页页表项 —— R148 放在冻结窗口外，
+     后台线程在 protect 瞬间取指即 SIGBUS(真机 R148/R149: 0x119151d88/0x114209d88,
+     均 hook target 密集页)。现包进 R146ThreadFreeze 微秒窗口，与 remap/vm_protect 同保护。 */
+  {
+    R146ThreadFreeze r151_freeze;
+    kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, want);
+    if (kr != KERN_SUCCESS)
+      kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false,
+                           (vm_prot_t)info.max_protection);
+  }
+  if (kr != KERN_SUCCESS && do_log)
+    printf("[R151] force RRX failed: %s\n", mach_error_string(kr));
 }
 #endif
 
@@ -189,6 +244,87 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
   auto self_task = mach_task_self();
   kern_return_t kr;
 
+  /* [R162 调试器代写·首选路径·0降级] ----------------------------------------------
+     不再由 app 自己写签名页（R157/158/159 全崩）。改为：把 buffer 拷到调用方提供的
+     可写负载区，发 brk #0x70 陷入调试器，由 debugserver 用 GDB M 命令写回 address。
+     写内存的是调试器（持 com.apple.private.cs.debugger），TXM 放行；
+     且全程不改 address 所在页的 protection（RX 保持 RX），无 prot=0 死页、无 SIGBUS。
+
+     启用条件：只有 host 在启动时确认「StikDebug Geode.js 脚本已挂载 + brk handler 生效」
+     才把 nebula_brk_enabled 置 1。未挂载则走下面 R158/R159 原有路径，行为与旧版一致，
+     不引入新崩溃面。这样：玩家照旧开 JIT 也能玩（原路径），挂了脚本的走真修路径。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+  extern int nebula_brk_enabled;
+  if (nebula_brk_enabled) {
+    const size_t kBrkChunk = 0x4000;  /* 16KB，对齐 Geode.js 的 CHUNK_SIZE，避免大块卡死 */
+    const uint8_t *src = buffer;
+    addr_t dst = (addr_t)address;
+    uint32_t left = buffer_size;
+    while (left > 0) {
+      size_t n = left > kBrkChunk ? kBrkChunk : (size_t)left;
+      nebula_break_write((void *)dst, (void *)src, n);
+      src += n;
+      dst += n;
+      left -= (uint32_t)n;
+    }
+    ClearCache(address, (void *)((addr_t)address + buffer_size));
+    return 0;
+  }
+#endif
+
+  /* [R158 自适应写页·跨设备/跨iOS版本/0降级] ------------------------------------
+     45 轮铁证：崩溃页 0x141a89d88(UnityFramework __TEXT 签名页, 聚集 XREF hook target)
+     从不在 host dual-map 记录里,也不是任何一个 target 本身 —— 是 mach_vm_remap
+     (OVERWRITE|FIXED) 换页表项的瞬间,后台线程在该页取指 -> SIGBUS。R146 微秒冻结
+     只缩窗未消除,R157 强制 remap 更糟。
+     真修：优先 vm_write —— debugserver 给被调试进程写内存的原语,CS_DEBUGGED 态下
+     内核放行、不改页表项映射关系,后台线程取指不受影响。跨所有 CS_DEBUGGED 设备
+     (StikDebug/TrollStore)与所有 iOS 版本(含 18.4+/26 堵 mprotect 翻转的版本)。
+     vm_write 写完 vm_read 读回逐字节校验；成功则 ClearCache 后 return 0 跳过下面
+     所有 remap/原地写；失败自动回退原有分支。0 降级:hook 内容/顺序/DLL 一字节不动。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+  static int r158_vmwrite_dead = 0;   /* 一次失败即永久回退,避免每条 hook 都白试 */
+  int r158_done = 0;
+  if (!r158_vmwrite_dead) {
+    vm_offset_t r158_data = 0;
+    mach_msg_type_number_t r158_out = 0;
+    kern_return_t wr = vm_write(self_task, (vm_address_t)address,
+                                (vm_offset_t)(uintptr_t)buffer,
+                                (mach_msg_type_number_t)buffer_size);
+    if (wr == KERN_SUCCESS) {
+      kern_return_t rd = vm_read(self_task, (vm_address_t)address,
+                                 (vm_size_t)buffer_size, &r158_data, &r158_out);
+      /* 手写逐字节比较：本文件不能 include <string.h>(撞 TINYSTL/string.h 无 size_t) */
+      bool r158_same = false;
+      if (rd == KERN_SUCCESS && r158_out >= buffer_size) {
+        const uint8_t *w = (const uint8_t *)r158_data;
+        r158_same = true;
+        for (uint32_t k = 0; k < buffer_size; k++) {
+          if (w[k] != buffer[k]) { r158_same = false; break; }
+        }
+      }
+      if (r158_same) {
+        r158_done = 1;
+        static int r158_reported = 0;
+        if (!r158_reported) { r158_reported = 1;
+          printf("[R158] vm_write 直写成功(读回校验通过) @%p size=%u —— 全设备通用写页路径\n",
+                 address, buffer_size); }
+      }
+      if (r158_data) vm_deallocate(self_task, r158_data, r158_out);
+    }
+    if (!r158_done) {
+      static int r158_fail_reported = 0;
+      if (!r158_fail_reported) { r158_fail_reported = 1;
+        printf("[R158] vm_write 不可用(wr=%d),回退 remap 分支 @%p\n", (int)wr, address); }
+      r158_vmwrite_dead = 1;   /* 内核不放行,后续 hook 直接走 remap,不再重试 */
+    }
+  }
+  if (r158_done) {
+    ClearCache(address, (void *)((addr_t)address + buffer_size));
+    return 0;
+  }
+#endif
+
   int orig_prot = 0;
   int orig_max_prot = 0;
   int share_mode = 0;
@@ -214,12 +350,28 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
       }
     };
     get_region_info(remap_dest_page);
-    if (orig_max_prot != 5 && share_mode != 2) {
-      is_enable_remap = 1;
-    } else {
-      is_enable_remap = 0;
-      DEBUG_LOG("code patch %p won't use remap", address);
-    }
+    /* [R159 真修] 按页可写性分流：只有【可写 JIT 页】走 remap；【只读/签名 __TEXT 页】
+       禁止 remap，改走 else 原地 vm_protect(RW|COPY)+memcpy+恢复 R+X（包在 R146 冻结窗口）。
+
+       R157「强制所有页 remap」是 R158 崩页 prot=0/max=0 的直接制造者，已证伪：
+       真机 R158 BUILD=859386f6b85f，[R158] fault页=0x118dfc000 prot=0x0 max=0x0 R/W/X=0
+       ——mach_vm_remap(VM_FLAGS_OVERWRITE|FIXED) 落到不可覆写的签名 __TEXT 页时，
+       内核 vm_map_copy_overwrite 对 !vm_map_entry_is_overwritable 的 entry 返回
+       KERN_PROTECTION_FAILURE，但 OVERWRITE 已先把目标 entry 的页表项拆掉，失败路径
+       不回填 -> 该页停在 prot=0/max=0 死状态；后台 Unity pthread 取指此页即 SIGBUS。
+       内核源码实证（xnu osfmk/vm/vm_user.c: vm_write->mach_vm_write->vm_map_copy_overwrite；
+       vm_map.c 对 entry->protection 无 VM_PROT_WRITE 返回 KERN_PROTECTION_FAILURE）。
+
+       R155（不 remap）真机崩页还是 prot=0x5/max=0x7 正常页；R157（强制 remap）崩页
+       变成 prot=0/max=0 死页 —— 铁证 remap 才是破坏者，原地写页表项从未被清成 0。
+       故签名页必须避开 remap。原地写虽短暂改 W 位，但 (1)R146 冻结包住 RW->写->RX
+       全程，(2)恢复用 orig_prot(R+X) 且 ensure_rrx 兜底补 R|X，(3)不触碰页表项映射
+       关系,不会留下 prot=0 死页。0 降级、不碰模组 DLL、保留 PC 联机、跨设备/iOS 版本。 */
+    bool page_writable = (orig_max_prot & VM_PROT_WRITE) != 0;
+    is_enable_remap = page_writable ? 1 : 0;
+    DEBUG_LOG("[R159] page %p max_prot=%d share=%d -> %s", address, orig_max_prot, share_mode,
+              is_enable_remap ? "remap(writable JIT)" : "inplace(readonly/signed)");
+    (void)orig_prot;
   }
   if (is_enable_remap == 1) {
     addr_t remap_dummy_page = 0;

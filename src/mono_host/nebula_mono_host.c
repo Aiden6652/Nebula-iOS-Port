@@ -26,6 +26,11 @@
 #include <pthread.h>
 #include <dirent.h>
 #include <sys/stat.h>    // mkdir（BepInEx 可写根目录）
+#include <sys/sysctl.h>  // R162b: P_TRACED 检测调试器 attach
+#include <sys/proc.h>    // R162b: P_TRACED
+#ifndef P_TRACED
+#define P_TRACED 0x00000800   // XNU 标准值，头文件未暴露时兜底
+#endif
 #include <strings.h>    // strcasecmp
 #include <errno.h>      // EEXIST（R47 配置目录幂等创建）
 
@@ -98,6 +103,19 @@ extern kern_return_t vm_region_64(vm_map_t target_task,
 #endif
 #ifndef CS_DEBUGGED
 #define CS_DEBUGGED 0x10000000   // 进程被调试器附加 → 内核授予 JIT 能力
+#endif
+// [R160] codesign 标志位：CS_HARD 内核语义 = "fail the mapping operation so the
+// process stays valid"（xnu bsd/kern/kern_cs.c cs_invalid_page）。置位时写签名
+// __TEXT 页 → 内核拒绝映射 → 页 prot=0/max=0 → 后台线程取指 SIGBUS。这正是
+// 159 轮真机崩页恒 prot=0 的根因：本进程 csflags=0x32003005 里 CS_DEBUGGED=1
+// 但 CS_HARD=1（CS_KILL=0）。CS_DEBUGGED 只管"不杀进程"，管不了 CS_HARD 的
+// 拒绝映射。PT_TRACE_ME 会同时清 CS_HARD/CS_KILL 并置 CS_DEBUGGED（Saagar Jha
+// 2020 JIT 技法 + xnu mach_process.c ptrace traced() 实证）。
+#ifndef CS_HARD
+#define CS_HARD 0x00000100
+#endif
+#ifndef CS_KILL
+#define CS_KILL 0x00000200
 #endif
 
 // [Nebula iOS] JIT 内存路线（2026-10-25 多轮实测定案，详见 nebula_jit_smoke 注释）：
@@ -2489,6 +2507,33 @@ static void neb_jit_trap(int sig, siginfo_t *si, void *ucv)
                 sig, si ? si->si_code : 0, si ? si->si_addr : NULL,
                 (unsigned long)pc, pdesc,
                 g_last_step ? g_last_step : "(null)", rss_mb());
+        /* [R152] 读 faulting 页真实 protection/max/share —— 一次定位 SIGBUS 页权限。
+           R151 铁证：崩页 0x118fb6000 既非 hook target 页(0x1615d8...) 也非
+           dual-map orig/alias 页(0x31a7.../0x30bd...)，改过的页都不在崩点。
+           用 vm_region_64 直接读，回答：该页到底有没有 X/R、是不是 execute-only。 */
+        if (pc) {
+            long ps152 = sysconf(_SC_PAGESIZE);
+            if (ps152 <= 0) ps152 = 16384;
+            vm_address_t pg152 = (vm_address_t)(pc & ~((uintptr_t)ps152 - 1));
+            vm_address_t a152 = pg152;
+            vm_size_t sz152 = 0;
+            vm_region_basic_info_data_64_t bi152;
+            mach_msg_type_number_t cnt152 = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj152 = MACH_PORT_NULL;
+            kern_return_t kr152 = vm_region_64(mach_task_self(), &a152, &sz152,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&bi152, &cnt152, &obj152);
+            if (kr152 == KERN_SUCCESS && a152 == pg152)
+                fprintf(g_logfp,
+                        "   [R152] fault页=%p prot=0x%x max=0x%x share=%d size=0x%llx R=%d X=%d\n",
+                        (void *)pg152, bi152.protection, bi152.max_protection,
+                        bi152.shared, (unsigned long long)sz152,
+                        !!(bi152.protection & VM_PROT_READ),
+                        !!(bi152.protection & VM_PROT_EXECUTE));
+            else
+                fprintf(g_logfp, "   [R152] fault页=%p vm_region_64 失败 kr=%d 或 base不符(a=%p)\n",
+                        (void *)pg152, (int)kr152, (void *)a152);
+        }
         fflush(g_logfp);
     }
     if (g_neb_log)
@@ -2518,6 +2563,80 @@ static void neb_install_trap(void)
     };
     for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
         sigaction(sigs[i], &sa, NULL);
+}
+
+/* [R158 链式 SIGBUS 诊断] --------------------------------------------------------
+   mono_jit_init 内部会装自家的 SIGSEGV/SIGBUS handler，覆盖 neb_jit_trap —— 这就是
+   45 轮 fault 页权限从没打出的根因。本函数在 mono_jit_init 【之后】调用：先保存
+   mono 的 handler，换成 r158 诊断 handler。诊断 handler 在崩溃现场先读 fault 页的
+   prot/max/share/R/W/X 打印 [R158] 行，再链式调用保存的 mono handler —— 保持 mono
+   的 native stacktrace 报告一字不变，零行为改变、只多一行取证。 */
+static struct sigaction g_r158_old_segv;
+static struct sigaction g_r158_old_bus;
+static int g_r158_chain_installed = 0;
+
+static void neb_r158_chained_handler(int sig, siginfo_t *si, void *ucv)
+{
+    /* 递归哨兵：mono handler 内部 double-fault 会二次进入本函数；第二次直接
+       转发默认处置，避免取证环节在已损坏的页上再次 vm_region 卡死。 */
+    static volatile sig_atomic_t r158_in = 0;
+    if (__sync_add_and_fetch(&r158_in, 1) > 1) {
+        struct sigaction d; memset(&d, 0, sizeof(d));
+        d.sa_handler = SIG_DFL; sigaction(sig, &d, NULL); raise(sig);
+        return;
+    }
+    /* 先取证：fault 页真实权限。si_addr 对 SIGBUS/SIGSEGV 是故障虚拟地址。 */
+    uintptr_t fa = si ? (uintptr_t)si->si_addr : 0;
+    if (g_logfp && fa) {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) ps = 16384;
+        vm_address_t pg = (vm_address_t)(fa & ~((uintptr_t)ps - 1));
+        vm_address_t a = pg;
+        vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t bi;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz,
+                             VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj);
+        if (kr == KERN_SUCCESS && a == pg)
+            fprintf(g_logfp,
+                    "[R158] fault页=0x%lx prot=0x%x max=0x%x share=%d R=%d W=%d X=%d sig=%d\n",
+                    (unsigned long)pg, bi.protection, bi.max_protection, bi.shared,
+                    !!(bi.protection & VM_PROT_READ), !!(bi.protection & VM_PROT_WRITE),
+                    !!(bi.protection & VM_PROT_EXECUTE), sig);
+        else
+            fprintf(g_logfp, "[R158] fault页=0x%lx vm_region_64 失败 kr=%d\n",
+                    (unsigned long)pg, (int)kr);
+        fflush(g_logfp);
+    }
+    /* 链式：转给 mono 原 handler，保持其 native stacktrace 报告不变。 */
+    __sync_sub_and_fetch(&r158_in, 1);   /* 取证完成，恢复正常后可重入 */
+    struct sigaction *old = (sig == SIGBUS) ? &g_r158_old_bus : &g_r158_old_segv;
+    if (old->sa_flags & SA_SIGINFO) {
+        if (old->sa_sigaction) old->sa_sigaction(sig, si, ucv);
+    } else if (old->sa_handler && old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
+        old->sa_handler(sig);
+    } else {
+        struct sigaction d; memset(&d, 0, sizeof(d));
+        d.sa_handler = SIG_DFL; sigaction(sig, &d, NULL); raise(sig);
+    }
+}
+
+static void neb_r158_install_chained(void)
+{
+    if (g_r158_chain_installed) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = neb_r158_chained_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    /* 保存 mono 的 handler，再装我们的（SIGBUS 是崩溃信号；SIGSEGV 一并覆盖） */
+    sigaction(SIGBUS, NULL, &g_r158_old_bus);
+    sigaction(SIGSEGV, NULL, &g_r158_old_segv);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+    g_r158_chain_installed = 1;
+    hlog("[host][r158] 链式SIGBUS诊断已装(保存mono handler,崩溃先打[R158] fault页再转发)");
 }
 
 /* —— [第十五轮] thread 级 mach 异常端口：先于 BSD signal 抓取真实 fault 地址 ——
@@ -2576,6 +2695,30 @@ static void *neb_exc_loop(void *arg)
                     (int)msg.exc, (unsigned long)fa, fdesc,
                     (unsigned long)fp, pdesc,
                     g_last_step ? g_last_step : "(null)", rss_mb());
+            /* [R156] 抓 fault 页真实 protection/max/share/R/X —— 直击后台线程 SIGBUS 崩页权限。
+               用 fa(EXC_BAD_ACCESS 的故障虚拟地址)定位页；vm_region_64 不依赖页当前可读。 */
+            if (fa) {
+                long ps156 = sysconf(_SC_PAGESIZE);
+                if (ps156 <= 0) ps156 = 16384;
+                vm_address_t pg156 = (vm_address_t)(fa & ~((uintptr_t)ps156 - 1));
+                vm_address_t a156 = pg156;
+                vm_size_t sz156 = 0;
+                vm_region_basic_info_data_64_t bi156;
+                mach_msg_type_number_t cnt156 = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t obj156 = MACH_PORT_NULL;
+                kern_return_t kr156 = vm_region_64(mach_task_self(), &a156, &sz156,
+                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi156, &cnt156, &obj156);
+                if (kr156 == KERN_SUCCESS && a156 == pg156)
+                    fprintf(g_logfp,
+                            "   [R156] fault页=%p prot=0x%x max=0x%x share=%d R=%d W=%d X=%d\n",
+                            (void *)(uintptr_t)pg156, bi156.protection, bi156.max_protection,
+                            bi156.shared, !!(bi156.protection & VM_PROT_READ),
+                            !!(bi156.protection & VM_PROT_WRITE),
+                            !!(bi156.protection & VM_PROT_EXECUTE));
+                else
+                    fprintf(g_logfp, "   [R156] fault页=%p vm_region_64失败 kr=%d\n",
+                            (void *)(uintptr_t)pg156, (int)kr156);
+            }
             fflush(g_logfp);
         }
         if (g_neb_log)
@@ -2599,11 +2742,21 @@ static void neb_install_mach_trap(void)
     if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
     kr = mach_port_insert_right(mach_task_self(), g_neb_exc_port, g_neb_exc_port, MACH_MSG_TYPE_MAKE_SEND);
     if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
-    /* 只在本线程（boot 线程，崩点所在）装 thread 级端口，避免覆盖 StikDebug 的 task 端口 */
-    kr = thread_set_exception_ports(mach_thread_self(),
-                                    EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
-                                    g_neb_exc_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
-    if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
+    /* [R156] 真机 R155 铁证：崩溃在【后台 _pthread_start 线程】(native stacktrace 显示)，
+       thread 级端口只装在 boot 线程 -> [mach-exc]/[R152] fault页 从没打出，40 轮抓不到崩页权限。
+       本设备 pthread_jit_write_protected_supported_np=1（靠 pthread_jit_write_protect_np 放行 JIT，
+       不依赖 mach 异常端口），故改用 task 级端口覆盖【所有线程含后建后台线程】。
+       mon 不在 mach 层拦截，收到 EXC_BAD_ACCESS 后回 KERN_FAILURE 让内核照常转 signal 给 mono。 */
+    kr = task_set_exception_ports(mach_task_self(),
+                                  EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
+                                  g_neb_exc_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
+    if (kr != KERN_SUCCESS) {
+        /* task 级失败则回退 boot 线程级（旧行为，不比原来差） */
+        kr = thread_set_exception_ports(mach_thread_self(),
+                                        EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
+                                        g_neb_exc_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
+        if (kr != KERN_SUCCESS) { g_neb_exc_port = MACH_PORT_NULL; return; }
+    }
     pthread_t t;
     if (pthread_create(&t, NULL, neb_exc_loop, (void *)(uintptr_t)g_neb_exc_port) == 0)
         pthread_detach(t);
@@ -2776,6 +2929,144 @@ static int nebula_have_jit(void) {
 #endif
 #endif
 }
+
+/* [R160] 用 PT_TRACE_ME 清掉 CS_HARD —— 纯运行时、不改 IPA、不改模组、不分发。
+ * 根因（xnu kern_cs.c cs_invalid_page 源码实证）：
+ *   if (flags & CS_HARD) retval = 1;   // 拒绝映射，页留在 prot=0 → 取指 SIGBUS
+ * 本进程 csflags=0x32003005：CS_DEBUGGED(0x10000000)=1 但 CS_HARD(0x100)=1。
+ * 159 轮所有写签名页失败（remap/inplace/vm_write）根源都是 CS_HARD 这一位：
+ * CS_DEBUGGED 只保证"代码签名失效不杀进程"，不保证"允许加载无效页"——后者
+ * 由 CS_HARD 控制。Saagar Jha 的越狱外 JIT 技法证明 ptrace(PT_TRACE_ME) 会让
+ * 内核清 CS_HARD+CS_KILL 并置 CS_DEBUGGED（mach_process.c traced()）。
+ *
+ * 安全约束（避免 PT_TRACE_ME 的著名坑：traced 进程收信号会停住且 launchd 无法
+ * 恢复 → 整机挂死）：必须配套 PT_SIGEXC，把信号转成 Mach 异常，由已有 task 级
+ * 异常端口 handler（neb_install_mach_trap，回 KERN_FAILURE 转发给 mono）接管。
+ *
+ * 幂等 + 可回退：CS_HARD 未置位则完全不动；NEBULA_R160=0 可整体关闭；
+ * ptrace 解析失败/调用失败则原样继续，零行为改变。 */
+static void neb_r160_clear_cs_hard(void)
+{
+#if TARGET_OS_IPHONE && defined(__APPLE__)
+    const char *off = getenv("NEBULA_R160");
+    if (off && *off == '0') { hlog("[host][r160] 已由 NEBULA_R160=0 关闭"); return; }
+
+    int before = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &before, sizeof(before)) != 0) {
+        hlog("[host][r160] csops 读 flags 失败，跳过"); return;
+    }
+    hlog("[host][r160] 进入 csflags=0x%x CS_HARD=%d CS_KILL=%d CS_DEBUGGED=%d",
+         before, !!(before & CS_HARD), !!(before & CS_KILL), !!(before & CS_DEBUGGED));
+
+    if (!(before & CS_HARD)) {
+        hlog("[host][r160] CS_HARD 未置位，签名页本就允许映射，无需动作"); return;
+    }
+
+    // ptrace 不在 iOS SDK 头文件里，但 libSystem 真实导出；前向声明 + dlsym。
+    typedef int (*ptrace_fn)(int, pid_t, void *, int);
+    ptrace_fn pf = (ptrace_fn)dlsym(RTLD_DEFAULT, "ptrace");
+    if (!pf) { hlog("[host][r160] dlsym(ptrace)=NULL，跳过"); return; }
+
+#define PT_TRACE_ME 0
+#define PT_SIGEXC  12
+    int r1 = pf(PT_TRACE_ME, 0, NULL, 0);
+    int r2 = pf(PT_SIGEXC, 0, NULL, 0);
+
+    int after = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &after, sizeof(after)) == 0) {
+        hlog("[host][r160] ptrace(TRACE_ME)=%d (SIGEXC)=%d csflags=0x%x->0x%x "
+             "CS_HARD=%d->%d CS_KILL=%d->%d CS_DEBUGGED=%d->%d",
+             r1, r2, before, after,
+             !!(before & CS_HARD),  !!(after & CS_HARD),
+             !!(before & CS_KILL),  !!(after & CS_KILL),
+             !!(before & CS_DEBUGGED), !!(after & CS_DEBUGGED));
+        if (!(after & CS_HARD))
+            hlog("[host][r160] ★ CS_HARD 已清除 —— 签名 __TEXT 页现在可写，Dobby inline hook 应不再 prot=0");
+        else
+            hlog("[host][r160] !! CS_HARD 仍在（iOS 18.4+/26 内核可能已堵 PT_TRACE_ME），维持原行为");
+    }
+
+    /* PT_SIGEXC 把信号转成 EXC_SOFTWARE Mach 异常。traced 进程若收信号而无
+       EXC_SOFTWARE handler，launchd 不知被 trace → 进程停住 → 整机挂死（Saagar
+       Jha 明确警告）。这里装专用端口 + 复用 neb_exc_loop(回 KERN_FAILURE 转发)，
+       兜住从 PT_TRACE_ME 到 mono handler 装好之间的整段窗口。 */
+    if (r2 == 0) {
+        mach_port_t sw_port = MACH_PORT_NULL;
+        kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &sw_port);
+        if (kr == KERN_SUCCESS) {
+            mach_port_insert_right(mach_task_self(), sw_port, sw_port, MACH_MSG_TYPE_MAKE_SEND);
+            kr = task_set_exception_ports(mach_task_self(), EXC_MASK_SOFTWARE,
+                                          sw_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
+            if (kr == KERN_SUCCESS) {
+                pthread_t t;
+                if (pthread_create(&t, NULL, neb_exc_loop, (void *)(uintptr_t)sw_port) == 0)
+                    pthread_detach(t);
+                hlog("[host][r160] EXC_SOFTWARE handler 已装（防 traced 进程收信号挂死）");
+            } else {
+                hlog("[host][r160] !! task_set_exception_ports(SOFTWARE)失败 kr=%d", (int)kr);
+            }
+        }
+    }
+#endif
+}
+
+/* [R162] 调试器代写（brk #0x70）全局开关 —— 定义给 Dobby 的 code-patch-tool-darwin.o 引用。
+ *
+ * 背景：iOS 18.4+ TXM 堵 "non-debugger initiated debug mapping"，app 自己写签名
+ * __TEXT 全崩（R157/158/159）。Geode SDK 在 iOS 26 量产验证的正解：app 发 brk #0x70
+ * 陷入调试器，由 debugserver（持 com.apple.private.cs.debugger）用 GDB M 命令写内存，
+ * 写的是调试器、TXM 放行、页权限全程不变（RX 保持 RX），无 prot=0 死页。
+ *
+ * 开关语义（R162b 自动化 / 0 降级 / 0 新崩溃面）：
+ *   - 自动检测：进程被调试器 attach（P_TRACED）=> 认为玩家是用 StikDebug
+ *     "Enable JIT and run script" 启动的，脚本已挂载 => 自动启用 brk。
+ *     玩家无需设任何环境变量，点 AU 图标（或 StikDebug 里 Enable JIT）即全自动。
+ *   - 未被 attach => 保持 0，Dobby 走 R158/R159 原有路径，行为与旧版完全一致。
+ *     （直接点图标普通启动、没脚本接 brk 的情况绝不会发 brk，不会 EXC_BREAKPOINT。）
+ *   - 逃生覆盖：NEBULA_BRK=0 强制关、NEBULA_BRK=1 强制开（排障用，正常不用设）。
+ *   为什么可以自动：P_TRACED 是内核对"本进程正被 ptrace attach"的如实反映，
+ *   探测它不发射任何异常/信号，跟"探测性 brk"完全不同，无崩溃风险。
+ */
+#if TARGET_OS_IPHONE && defined(__APPLE__)
+int nebula_brk_enabled = 0;
+
+static int neb_r162_is_attached(void)
+{
+    struct kinfo_proc info;
+    memset(&info, 0, sizeof(info));
+    size_t len = sizeof(info);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
+    if (sysctl(mib, 4, &info, &len, NULL, 0) == 0 && len > 0)
+        return (info.kp_proc.p_flag & P_TRACED) ? 1 : 0;
+    return 0;
+}
+
+static void neb_r162_init_brk(void)
+{
+    const char *e = getenv("NEBULA_BRK");
+    if (e && *e == '0') {
+        nebula_brk_enabled = 0;
+        hlog("[host][r162] brk 代写被强制关闭（NEBULA_BRK=0）—— Dobby 走 R158/R159 原有写页路径");
+        return;
+    }
+    if (e && *e == '1') {
+        nebula_brk_enabled = 1;
+        hlog("[host][r162] ★ brk #0x70 调试器代写已强制启用（NEBULA_BRK=1）");
+        return;
+    }
+    /* 默认：按 P_TRACED 自动判定，无需任何手动设置 */
+    int attached = neb_r162_is_attached();
+    nebula_brk_enabled = attached ? 1 : 0;
+    if (attached)
+        hlog("[host][r162] ★ brk #0x70 调试器代写已自动启用（检测到 P_TRACED，"
+             "StikDebug 脚本已 attach）—— 玩家无需设环境变量，全自动");
+    else
+        hlog("[host][r162] brk 代写未启用（未被调试器 attach）—— Dobby 走 R158/R159 原有写页路径；"
+             "用 StikDebug \"Enable JIT and run script\" 启动本 App 即自动启用");
+}
+#else
+/* 非 iOS：Dobby 的 brk 分支不编译，符号无需定义 */
+#endif
 
 // 返回 1 = JIT 已就绪；返回 0 = 超时仍未就绪（调用方应优雅退出，别硬崩）。
 static int nebula_wait_for_jit(void) {
@@ -3302,6 +3593,59 @@ static int g_nebula_tramp_n = 0;
 
 static long nebula_ps(void) { long ps = sysconf(_SC_PAGESIZE); return ps > 0 ? ps : 16384; }
 
+/* [R125] native method 指针有效性守卫（真修复，非绕过）。
+ * 真机 BUILD=8b349c49(R124) 崩栈与 R123 完全一致：
+ *   NebulaPlugin.LoadInternal -> get_sceneLoaded -> UnityAction`2..cctor
+ *   -> Il2CppSystem.Type:internal_from_handle -> il2cpp_runtime_invoke
+ *   -> SIGSEGV，native fault 指令 ldr w8,[x0,#8]（x0=method）。
+ * 实证 R123(method==0 守卫) + R124a(缺失方法返回0) 都进了产物但未生效：
+ *   method 不是 0，也不是"找不到"的坏桩，而是【非0野指针】——
+ *   il2cpp_runtime_invoke 读 method+8(methodPointer) 时 method 页已不可读。
+ * 这是 Il2CppInterop 对 internal_from_handle 的 method 缓存(在 Type..cctor
+ * 早期用 token 解析)在 iOS 上指向失效 native 内存，PC 端现场生成 interop 避开。
+ *
+ * 修法（参数有效性守卫·跨 AU 版本/设备/iOS 通用·成功路径零影响）：
+ *   Il2CppInterop.Runtime.dll 的 il2cpp_runtime_invoke wrapper 在调 _Raw 前先调
+ *   本函数校验 method 指向的页可读（且 method+8 同页可读）；不可读则返回 0，
+ *   让 internal_from_handle 走其 IL 自带的 `dup/brtrue -> ldnull` null 分支安全返回。
+ *   method 有效时本函数恒返回 1，_Raw 原样透传全部参数，行为与 PC 完全一致。
+ *   不是跳过功能：仅在 native 指针已失效、原本必崩的异常路径上做安全降级。
+ *
+ * 正确性要点：vm_region_64 返回"地址 >= a 的第一个 region"，野指针落在 unmapped
+ *   区时会返回一个 a'>a 的 region；必须校验 returned_base == 查询页基址，否则误判。 */
+__attribute__((visibility("default")))
+int nebula_method_readable(const void *method)
+{
+    if (!method) return 0;
+    vm_address_t q = (vm_address_t)(uintptr_t)method;
+    long ps = nebula_ps();
+    vm_address_t page = q & ~((vm_address_t)ps - 1);
+    vm_address_t a = page;
+    vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t bi;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&bi, &cnt, &obj);
+    if (kr != KERN_SUCCESS) return 0;
+    if (a != page) return 0;                       /* 野指针落在 unmapped 区 */
+    if (!(bi.protection & VM_PROT_READ)) return 0; /* execute-only 页不可读 */
+    /* method->methodPointer 在 +8；同页内即已覆盖跨页边界的极端情况 */
+    if (q - page > (vm_address_t)ps - 8) {
+        vm_address_t a2 = page + ps;
+        vm_address_t q2 = a2;
+        vm_size_t sz2 = 0;
+        vm_region_basic_info_data_64_t bi2;
+        mach_msg_type_number_t cnt2 = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj2 = MACH_PORT_NULL;
+        kr = vm_region_64(mach_task_self(), &q2, &sz2, VM_REGION_BASIC_INFO_64,
+                          (vm_region_info_t)&bi2, &cnt2, &obj2);
+        if (kr != KERN_SUCCESS || q2 != a2 || !(bi2.protection & VM_PROT_READ)) return 0;
+    }
+    return 1;
+}
+
 static int nebula_is_tramp(uintptr_t base) {
     for (int i = 0; i < g_nebula_tramp_n; i++)
         if (g_nebula_tramp[i].base == base) return 1;
@@ -3407,6 +3751,62 @@ int nebula_jit_make_executable(void *addr, uint32_t size) {
     sys_icache_invalidate((void *)base, ps);
     hlog("[host][r63] make_executable: 翻 RW->RX @%p -> %d", (void *)base, r);
     return r;
+}
+
+/* [R154 NEBULA iOS] execute-only 页全地址空间扫描补 R —— 取代 R153 的段名依赖。
+   R153 隐患(自查发现)：只扫 __TEXT_EXEC 段；iOS 第三方 app 代码多在 __TEXT,__text，
+   该段常不存在 -> scanned=0 白做。且崩溃页 0x11703b000 不走 host 任何写路径。
+   R154 修法(0降级·不碰DLL·跨版本/设备/iOS)：vm_region_64 逐 region 遍历整个地址空间，
+   对所有「有 X 但缺 R」的页(arm64e execute-only 的硬件特征，与段名无关)补 R 位，
+   只加 R、不改字节、不降 X、不碰 W^X。节流打点避免刷屏，聚合计数给真机读频率。 */
+static void nebula_r154_ensure_execute_only_rx(void) {
+#ifdef __APPLE__
+    int regions = 0, xonly = 0, fixed = 0, failed = 0, logged = 0;
+    vm_address_t a = 0;
+    for (;;) {
+        vm_address_t base = a;
+        vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t bi;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &base, &sz,
+                              VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj);
+        if (kr != KERN_SUCCESS || sz == 0) break;
+        regions++;
+        bool has_x = !!(bi.protection & VM_PROT_EXECUTE);
+        /* [R155] arm64(含APRR)：protection 字段【不反映】APRR execute-only 硬件真状态，
+           字段显示 R+X(0x5) 仍可能是硬件 execute-only。R154 xonly=0 是该字段假象。
+           改为对所有可执行 region 无条件 re-protect 成 R+X（已 R+X 页为 no-op）。 */
+        bool need_r = has_x;
+        if (need_r) {
+            xonly++;
+            /* target = 现权限 + R，且不超过 max；保留 X，绝不减权限 */
+            vm_prot_t target = (vm_prot_t)((bi.protection | VM_PROT_READ) & bi.max_protection);
+            bool do_log = (logged < 20) || (xonly % 500 == 0);
+            if (target & VM_PROT_READ) {
+                kr = vm_protect(mach_task_self(), (vm_address_t)base, (vm_size_t)sz, FALSE, target);
+                if (kr == KERN_SUCCESS) {
+                    fixed++;
+                    if (do_log) { logged++; printf("[R154] xonly页=%p size=0x%llx prot=0x%x->0x%x(max=0x%x) 补R OK\n",
+                        (void *)(uintptr_t)base, (unsigned long long)sz,
+                        bi.protection, target, bi.max_protection); }
+                } else {
+                    failed++;
+                    if (do_log) { logged++; printf("[R154] xonly页=%p prot=0x%x vm_protect失败 kr=%d\n",
+                        (void *)(uintptr_t)base, bi.protection, (int)kr); }
+                }
+            } else {
+                failed++;
+                if (do_log) { logged++; printf("[R154] xonly页=%p prot=0x%x max=0x%x 无R权限无法补\n",
+                    (void *)(uintptr_t)base, bi.protection, bi.max_protection); }
+            }
+        }
+        a = base + sz;   /* 推进到下一 region */
+    }
+    printf("[R154] 汇总: regions=%d xonly=%d fixed=%d failed=%d\n",
+           regions, xonly, fixed, failed);
+    fflush(NULL);
+#endif
 }
 
 /* [R63] trampoline 用 mmap 隔离页(RW)，避免与相邻堆同页被翻 RX 踩踏；并记录基址/大小用于判别 */
@@ -3634,6 +4034,13 @@ static void nebula_setup_native_dllmaps(const char *appdir)
         hlog("[host][r62] dllmap: nebula_jit -> %s（detour 内存翻转原生函数）", self);
     }
 
+    /* ---- 1.6) [R125] nebula_guard：method 指针可读性守卫（修 internal_from_handle 野指针崩）。
+       必须在下面 static_shim 的 return 之前挂，否则 CoreLib 静态链成功时会被跳过。 ---- */
+    if (self) {
+        mono_dllmap_insert(NULL, "nebula_guard", NULL, self, NULL);
+        hlog("[host][r125] dllmap: nebula_guard -> %s（il2cpp_runtime_invoke method 可读性守卫）", self);
+    }
+
     /* ---- 1.7) [R133] GameAssembly -> UnityFramework：修音频注入插件 NativeLibrary.Load DllNotFound。
        必须放在下面 static_shim 的 return 之前（那里会提前返回）。初始化阶段挂即可, 纯 dllmap 无 detour/无 JIT。 ---- */
     nebula_install_gameassembly_dllmap(appdir);
@@ -3709,7 +4116,10 @@ static void *boot_thread_impl(void *arg) {
         log_try("/var/mobile/nebula_host.txt");
         hlog("[host] === boot start ===");
         hlog("[host] BUILD=%s", NEBULA_BUILD_TAG_STR);
-        hlog("[host][r121] ===== R121 真修复：dual-map 别名表耗尽导致 detour 写 RX 页 SIGSEGV（通用加载器分支同步）=====");
+        hlog("[host][u001] ===== U001 通用加载器分支：加载入口改 UniversalExecute（任意 BepInEx6 IL2CPP 插件包）=====");
+        hlog("[host][u001] nebula_r56_invoke_manual_execute 优先调 UniversalExecute（PreloadInteropAssemblies+Execute），找不到回退 NebulaManualExecute(NOS)。");
+        hlog("[host][u001] 本分支与 main 分开发布：main 仍 NOS-only，本分支通用。IL2CPPChainloader.dll 由 tools/patch_universal_execute 加通用入口。\n");
+        hlog("[host][r121] ===== R121 真修复：dual-map 别名表耗尽导致 detour 写 RX 页 SIGSEGV =====");
         hlog("[host][r122] ===== R122 真修复：il2cpp_runtime_class_init(0) null 守卫（修 async 状态机 cctor 崩）=====");
         hlog("[host][r122] 崩链: Harmony.PatchAll -> GetFunctionPointer -> JIT -> _CoUseZipline_d__39:.cctor -> il2cpp_runtime_class_init(IntPtr.Zero) -> SIGSEGV；R119 DEFER 拦不住 JIT 内部 cctor。");
         hlog("[host][r122] 修法：Il2CppInterop.Runtime.dll 里把该 P/Invoke 改名 _Raw 保留 EntryPoint，建同名 wrapper：klass==0 no-op，非 0 透传。跨程序集调用点按名字自动绑 wrapper，设备 interop DLL 零改动。");
@@ -3777,6 +4187,38 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r150] 修法(0降级·加载器侧·跨插件通用)：build_ios.sh 用 Cecil 给 BepInEx.Core 注入 NebulaVersionCompat——Prefix(ref string) 按 semver 截掉 '+' 后 build metadata；Install() 用 HarmonyX 挂到 System.Version.Parse(string)；BaseChainloader.Execute() 入口调用(所有插件加载前)。语义正确、对齐PC、对无+'正常版本号零影响，所有带hash版本号的插件一并按PC行为加载。\n");
         hlog("[host][r150] 台式验证：patch 前 Version.Parse(\"0.0.1+hash\") 抛 FormatException，patch 后=0.0.1；正常 1.2.3.4 零影响；注入dll GetTypes 121->122 全过。\n");
         hlog("[host][r150] 真机验收：boot 出现本 banner；GamePatch 加载成功(不再 FormatException/TypeInitializationException)，衣柜解锁补丁加载完成；配合 R149(alias嵌套) 不再 SIGBUS；NOS NebulaLog.txt 写入；进大厅+音乐。\n");
+        hlog("[host][r152] ===== R152 崩溃页权限取证：SIGBUS 盲区一次定位（R151 根因证伪后）=====\n");
+        hlog("[host][r152] 真机 R151(BUILD=bc0f5c7e)铁证：①600MB止血成功(DIAG仅前10条+每万条,freeze active:72线程生效) ②PatchAll历史首次跑满 seq=160 ok=158(心跳seq=140) ③R148根因【证伪】——DIAG全 prot=0x5(R+X完整)、force=0,execute-only缺R页根本不存在,ensure_rrx自愈从未触发 ④仍 SIGBUS:faulting PC 0x118fb7afc+后台_pthread_start+假符号CloseNLSocket/DllCanUnloadNow。\n");
+        hlog("[host][r152] 关键盲区：崩页 0x118fb6000 既非 hook target 页(0x1615d8...,DIAG prot=0x5正常) 也非 dual-map orig/alias 页(0x31a7.../0x30bd.../0x158...),我们改过的页都不在崩点。R146冻结/R147补X/R148补R/R149防嵌套/R151窗口内protect 全部没打中——因为根本没改到崩页。\n");
+        hlog("[host][r152] 修法(纯诊断·零行为改变·不降级)：neb_jit_trap 的 SIGBUS/SIGSEGV 处理器加 vm_region_64 读 si_addr 页的真实 protection/max/share/R/X 并打 [R152] fault页行。mono 自带 handler 会覆盖 BSD trap,但本 trap 在 mono_jit_init 之前装且 double-fault 前先打,结合 native stacktrace 的 si_addr 一次定位崩页权限。\n");
+        hlog("[host][r152] 真机验收：boot 出现本 banner；崩溃时 nebula_host.txt 出现 [R152] fault页=... prot=0x.. R=? X=? ——据此判定:若 X=0 则崩页被谁翻成不可执行(查vm_protect调用源);若 R=0 则是 execute-only 数据读;若 R=X=1 则物理页/页表项被 remap 换坏(查vm_remap)。\n");
+        hlog("[host][r154] ===== R154 0降级真修：execute-only 页全地址空间补R(取代R153段名依赖) =====\\n");
+        hlog("[host][r154] 自查推翻R153：R153只扫__TEXT_EXEC段，但iOS第三方app代码多在__TEXT,__text，该段常不存在->scanned=0白做；且真机R152崩溃页0x11703b000不走host任何写路径(dual-map/Dobby DIAG全无记录)。\\n");
+        hlog("[host][r154] 根因(不变)：arm64e(AprR)代码页execute-only(--X无R)，detour跳板 ldr x17,[pc,#8] 从页内literal读地址=数据读execute-only页->SIGSEGV。R146~R153全打偏(补X/补R/冻结/防嵌套/段扫描)。\\n");
+        hlog("[host][r154] 修法(0降级·不碰DLL·跨版本/设备/iOS)：用vm_region_64逐region遍历整个地址空间，对所有『有X无R』的execute-only页补R位(只加R·不改字节·不降X·不碰W^X)，打[R154]行+聚合计数。与段名无关，凡execute-only页必命中。\\n");
+        hlog("[host][r154] 真机验收：boot出现本banner；[R154] 汇总: regions=N xonly=M fixed=K；若xonly>=1且fixed>=1则已补R；不再SIGSEGV于0x...BAFC；进大厅+音乐；PatchAll seq=160。若xonly=0则证明崩页非execute-only(是dual-map remap换坏页表项或Il2CppInterop detour其他路径)，转查SIGSEGV栈dual-map JIT页。\\n");
+        hlog("[host][r155] ===== R155 0降级真修：APRR execute-only 字段假象→无条件 re-protect R+X =====\\n");
+        hlog("[host][r155] 决定性纠正(用户)：M4双架构(arm64+arm64e)，但AU以arm64(非e)运行——arm64一样有APRR(ARMv8.2+)，execute-only页机制成立。R148~R154全盘否定的前提『arm64没APRR』是错的。\\n");
+        hlog("[host][r155] 真根因：vm_region/mach_vm_region 的 protection 字段【不反映】APRR execute-only 硬件真状态——字段读回0x5(R+X)仍可能是硬件 execute-only。R154实测 xonly=0、R151 force=0 全是该字段假象，从不是『没有execute-only页』。R148 的 if(!lost_r&&!lost_x)return 用同一字段判断，恒false→40轮从未真正补过R。\\n");
+        hlog("[host][r155] 修法(0降级·不碰DLL·跨版本/设备/iOS)：①DobbyCodePatch 的 nebula_r148_ensure_rrx 去掉字段早退，无条件 mach_vm_protect 跳板页成 max|R|X(已RX为no-op·execute-only被强制恢复可读)；②host 的 nebula_r154 扫描去掉 has_r 判断，对所有 has_x region 无条件 re-protect R+X。不再信 protection 字段。\\n");
+        hlog("[host][r155] 真机验收：boot出现本banner；PatchAll跑满seq≈160；不再SIGBUS/SIGSEGV于0x...d88/BAFC；进大厅+有音乐；[R151-DIAG] 里 force 计数可>0(证明真的补了R)。\\n");
+        hlog("[host][r156] ===== R156 纯诊断：mach 异常端口升级 task 级 + fault 页权限取证（R155 补R生效仍崩） =====\\n");
+        hlog("[host][r156] 真机 R155(BUILD=353fa79)铁证：force=0→force=99(无条件补R真生效)、[R154]汇总 regions=1874 xonly=20 fixed=20(补了20页)，但【仍 SIGBUS 于 0x116905d88】——与R149同一d88崩点。R154补的页全在0x102/0x108/0x114/0x14a/0x155/0x158段(mono JIT/heap)，崩溃页0x1169xxxx(UnityFramework __TEXT)从没被补过、也不在dual-map记录里。execute-only补R这条路够不到崩页。\\n");
+        hlog("[host][r156] 盲区根因：mach 异常端口只装 boot 线程(thread_set_exception_ports(mach_thread_self()))，但 native stacktrace 显示崩溃在后台 _pthread_start 线程——[mach-exc]/[R152] fault页 40轮从没打出。本设备 pthread_jit_write_protect_supported_np=1(JIT靠pthread_jit_write_protect_np放行,不依赖mach端口)。\\n");
+        hlog("[host][r156] 修法(纯诊断·零hook行为改变)：①task_set_exception_ports 装 task 级端口覆盖所有线程含后建后台线程(失败回退boot线程级)；②neb_exc_loop 收到 EXC_BAD_ACCESS 时用 fa(fault虚拟地址)vm_region_64 读该页 prot/max/share/R/W/X 打 [R156] fault页行。下次真机一次定位崩页权限。\\n");
+        hlog("[host][r157] ===== R157 0降级真修：签名 __TEXT 页强制走 remap，不再原地 vm_protect 破坏 code signature =====\\n");
+        hlog("[host][r157] 根因(日志静态定位·不依赖抓系统日志)：崩溃页 0x116905000 = UnityFramework __TEXT 已签名页(max=5/share=2)，聚集 6+ XREF hook target(0x116904248/0x1169047C0/0x1169048E8/0x116907AFC...)。code-patch-tool-darwin.cc 的 is_enable_remap 判断 (orig_max_prot!=5 && share!=2) 把签名页判为0 -> else 分支原地 vm_protect(RW|COPY)+memcpy 改写已签名页 -> 签名 hash 失效 -> 后台 Unity pthread 执行该页 SIGBUS + Memory around PC 空白。45轮修复全在 JIT 页(max=7/share=1 走 remap)，从未覆盖签名页原地写路径。\\n");
+        hlog("[host][r157] 修法：is_enable_remap 强制=1 —— 所有页(含签名 __TEXT)走 remap 匿名副本写+mach_vm_remap 覆盖，原签名页从不被原地改写。0降级·不碰DLL·保留PC联机。\\n");
+        hlog("[host][r157] 真机验收：boot 出现本 banner + [R157] force remap 打点；不再 SIGBUS 于 0x...d88；进 NOS 大厅 + 背景音乐；PatchAll seq≈160。\\n");
+        hlog("[host][r158] ===== R158 0降级真修+定性：自适应写页(vm_write优先) + 链式SIGBUS诊断 =====\\n");
+        hlog("[host][r158] 事实(静态+芯片文档)：崩溃页 0x141a89d88=UnityFramework __TEXT 签名页(聚集6+XREF target但PC不等于任何target),从不在host dual-map 840条记录里。R146冻结/R157强制remap均崩同一d88。硬件:APRR自A11引入(比TXM的A15早),故A11+含M4的CS_DEBUGGED只能RW↔RX翻转、不能真RWX;仅A10-可RWX。\\n");
+        hlog("[host][r158] 修法1(跨设备/跨iOS版本/0降级·不碰DLL)：DobbyCodePatch写页运行时自适应——优先 vm_write(debugserver原语,CS_DEBUGGED放行,不改页表项,后台线程取指不受影响,跨StikDebug/TrollStore与iOS 18.4+/26),vm_read读回逐字节校验;失败自动回退remap。修法2(纯诊断零行为改变)：mono_jit_init之后链式覆盖SIGBUS/SIGSEGV handler,崩溃先打[R158] fault页prot/max/R/W/X再转发mono原handler。\\n");
+        hlog("[host][r158] 真机验收：boot出现本banner；[R158] vm_write直写成功 打点=写页走通用路径；若仍崩则必见 [R158] fault页=0x... prot=0x.. R/W/X=... ——据此一次定性;进 NOS 大厅+背景音乐;PatchAll seq≈160。\\n");
+        hlog("[host][r160] ★根因终定性(xnu kern_cs.c实证)：csflags=0x32003005 里 CS_DEBUGGED=1 但 CS_HARD=1；cs_invalid_page 对 CS_HARD 页直接拒绝映射(retval=1)→页prot=0→取指SIGBUS。CS_DEBUGGED 只管不杀进程，管不了 CS_HARD。修法：mono_jit_init 前 ptrace(PT_TRACE_ME)+PT_SIGEXC 清 CS_HARD/CS_KILL，纯运行时不改IPA/模组/不分发/玩家零感知。真机验收：看 [host][r160] csflags=0x...->0x... CS_HARD=1->0 且进大厅+音乐+PatchAll跑满。若 CS_HARD 仍在=iOS18.4+已堵此法，NEBULA_R160=0 可退。\\n");
+        hlog("[host][r159] ===== R159 0降级真修：签名/只读页禁用 remap（R157强制remap制造 prot=0 死页）=====\\n");
+        hlog("[host][r159] 真机 R158(BUILD=859386f6b85f)定性铁证：[R158] vm_write 不可用(wr=1=KERN_INVALID_ADDRESS)→修法全程未生效→158 hook 全回退 remap；崩页 0x118dfc000 prot=0x0 max=0x0 R/W/X=0 sig=10，IP 0x118dffafc=XREF target t0(code=0x118d9d0e4)。内核源码实证(xnu vm_user.c/vm_map.c)：vm_write→mach_vm_write→vm_map_copy_overwrite，对不可覆写签名页返回 KERN_PROTECTION_FAILURE 且 OVERWRITE 先拆页表项失败不回填→prot=0 死页；vm_address_t 在 arm64 是64位非截断。\\n");
+        hlog("[host][r159] 修法(0降级·跨版本/设备/iOS·只改Dobby源码patch)：is_enable_remap 由 R157 强制=1 改为按页可写性分流——max_prot 含 W 的可写 JIT 页走 remap；只读/签名 __TEXT 页(max 无 W)走 else 原地 vm_protect(RW|COPY)+memcpy+恢复 orig_prot(R+X)，全程包 R146 冻结窗口，末尾 ensure_rrx 兜底补 R|X。签名页不再被 OVERWRITE 清成 prot=0；不碰模组DLL、保留PC联机。\\n");
+        hlog("[host][r159] 真机验收：boot出现本banner + [R159] page 0x... -> inplace(readonly/signed) 打点；崩页不再 prot=0/max=0；进 NOS 大厅+背景音乐；PatchAll seq≈160。\\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
@@ -3801,7 +4243,7 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r134] 真机 R133 诊断铁证([R133-DIAG] 10 行)：9 处 NONNULL/NONZERO，唯 MakeGenericType#0=NULL。用户核心洞察：设备已开 JIT(CS_DEBUGGED/MAP_JIT/RX 翻转), 不该判『AOT 无解』, 而应直接拿 AOT 里已真实存在的 closed class——sceneLoaded 事件本身就是 UnityAction<Scene,LoadSceneMode>, 其 Il2CppClass 必在引擎二进制中。\n");
         hlog("[host][r134] 修法1(NOS·真修·0降级)：build_ios.sh 在 R132 patch 后跑 tools/patch_unityaction_closedclass, 把 UnityAction`2.cctor 的 MakeGenericType 死链整段替换为 GetIl2CppClass(SceneManager)->il2cpp_class_get_field_from_name(\"sceneLoaded\")->il2cpp_field_get_type->il2cpp_class_from_il2cpp_type, 拿到的 real closed class 直接 stsfld 到 Il2CppClassPointerStore.NativeClassPtr, 后续 Invoke/.ctor method 指针用该有效 class 填。全程 native、绕开被 strip 的 MakeGenericType、无 null 跳过分支——要么真修成功(NONZERO), 要么暴露 ZERO 诊断, 无中间降级态。跨 AU 版本/设备/iOS 成立(Unity sceneLoaded 字段/类型固定)。\n");
         hlog("[host][r134] 修法2(音频·真修)：R133 证实 dllmap 对 NativeLibrary.Load 无效(mono 不走 dllmap), 故 tools/patch_injector_loadpath 把 InjectorHelpers..cctor 的 NativeLibrary.Load(\"GameAssembly\") 第一参数改读 env BEPINEX_GAME_ASSEMBLY_PATH(宿主已 setenv 指向 UnityFramework), 空则 fallback \"GameAssembly\"(PC/Win 零变化)。栈中立 IL、幂等、ildump 验证。\n");
-        hlog("[host][r134] 真机验收点：boot 出现本 banner；[r54][log] 行出现 [R134-CLOSED] closedClass=NONZERO(真修成功)；InjectorHelpers 不再 DllNotFoundException: GameAssembly；进 NOS 大厅 + 有背景音乐；PatchAll 保持 seq≈160。main 仍 NOS-only。UL 保留 U001 通用入口。\n");
+        hlog("[host][r134] 真机验收点：boot 出现本 banner；[r54][log] 行出现 [R134-CLOSED] closedClass=NONZERO(真修成功)；InjectorHelpers 不再 DllNotFoundException: GameAssembly；进 NOS 大厅 + 有背景音乐；PatchAll 保持 seq≈160。main 仍 NOS-only。\n");
         hlog("[host][r133] ===== R133 音频真修(GameAssembly dllmap) + NOS get_TypeHandle(null) 精确诊断插桩 =====\n");
         hlog("[host][r133] 真机 BUILD=107eb3815142(R132)：R132 两个补丁【都进了设备】(指纹 c5750d13f3158958 变更强制覆盖 135 文件 + R132b 生效), 但结果一成一败：\n");
         hlog("[host][r133]   ①音频: 错误从 Single: Sequence contains no matching element 推进到 NativeLibrary.Load(\"GameAssembly\") DllNotFound —— R132b(Single->FirstOrDefault) 生效, 暴露下一层崩点。\n");
@@ -3827,11 +4269,9 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r130] 修法（真修复·非绕过·跨版本/设备/iOS）：回归 R127 全 DEFER——除白名单外所有类 cctor 一律 DEFER（保住 detour 跑满 160）；白名单仅放行 namespace=UnityEngine.SceneManagement 且类名∈{Scene,SceneManager,SceneManagerAPIInternal,SceneManagerAPI,LoadSceneMode} 这 5 个纯 native 解析类——其 cctor 只做 GetIl2CppClass/GetIl2CppField/GetIl2CppMethodByToken/runtime_class_init，0 处 MakeGenericType/get_TypeHandle/internal_from_handle 坏链，放行安全且能让 Scene.NativeClassPtr 正确设置（修 R127 sceneLoaded 崩点）。CACHE_VERSION 41->42 强制重编 mono。R122 class_init(0) guard 保留兜底。");
         hlog("[host][r130] 真机验收：boot 出现本 banner；DEFER 日志恢复到约 170+ 类（仅 Scene 系 5 类放行）；不再 detour 阶段 class_value_size 崩、不再 UnityAction`2 get_TypeHandle NRE；心跳 DONE 时 ok>=150 报 patch 充足；PatchAll 跑满 seq≈160、sceneLoaded 注册完成、进 NOS 大厅劫持原版。");
 
-        hlog("[host][r121] 根因：NEBULA_ALIAS_MAX=64 静态表被第65个 JIT 代码页撑满，表满时 return base 把原 RX 页当别名返回；R120 的 Apply/Copy 补丁经 nebula_jit_alias 拿到 RX 地址写入 -> DetourHelper.Write SIGSEGV。");
-        hlog("[host][r121] 修法（非绕过）：①别名表改动态数组+翻倍扩容；②nebula_jit_alias 查不到时懒建 RW 别名(写入必落别名的硬不变量)；③扩容/remap 失败打明确日志。原页始终 RX 不变。");
-        hlog("[host][u001] ===== U001 通用加载器分支：基于 R116，加载入口改 UniversalExecute（任意 BepInEx6 IL2CPP 插件包）=====");
-        hlog("[host][u001] nebula_r56_invoke_manual_execute 优先调 UniversalExecute（PreloadInteropAssemblies+Execute），找不到回退 NebulaManualExecute(NOS)。");
-        hlog("[host][u001] 本分支与 main 分开发布：main 仍 NOS-only，本分支通用。IL2CPPChainloader.dll 由 tools/patch_universal_execute 加通用入口。");
+        hlog("[host][r121] 根因：NEBULA_ALIAS_MAX=64 静态表被第65个 JIT 代码页撑满，表满时 return base 把原 RX 页当别名返回；R120 的 Apply/Copy 补丁经 nebula_jit_alias 拿到 RX 地址写入 -> DetourHelper.Write SIGSEGV。日志证据：dual-map 成功正好64次，崩溃前 make_writable 别名=原地址 @0x164950000。");
+        hlog("[host][r121] 修法（非绕过）：①别名表改动态数组+翻倍扩容(消除容量上限)；②nebula_jit_alias 查不到时懒建 RW 别名(写入必落别名的硬不变量)；③扩容/remap 失败打明确日志。原页始终 RX 不变。");
+        hlog("[host][r121] 真机验收：boot 出现本 banner；不再在 seq~38 崩于 DetourNativeARMPlatform:Apply -> DetourHelper:Write；dual-map 可超过64次并出现 [host][r121] 别名表扩容 日志。");
         hlog("[host][r116] ===== R116：修第三方插件 InjectorHelpers 模块查找（GameAssembly.dylib -> UnityFramework）=====");
         hlog("[host][r116] ImmersionAudioBridge 等用 RegisterTypeInIl2Cpp 的插件，之前 InjectorHelpers..cctor 里 Process.Modules.Single(GameAssembly) 在 iOS 找不到崩；IL 补丁加 UnityFramework 匹配。");
         hlog("[host][r116] main 仍 NOS-only（加载逻辑/时序/Dobby/心跳静音/R115 cctor 取证均不变）；版本适配宿主侧已完成（进程名恒放行+interop通用+路径递归探测）。");
@@ -4019,9 +4459,21 @@ static void *boot_thread_impl(void *arg) {
         if (csops(getpid(), CS_OPS_STATUS, &f2, sizeof(f2)) == 0)
             hlog("[host] init 前 csflags=0x%x CS_DEBUGGED=%d", f2, (f2 & CS_DEBUGGED) ? 1 : 0);
     }
+    /* [R160] 在 init 前用 PT_TRACE_ME 清 CS_HARD（签名页可写的关键位）。
+       必须在 mono_jit_init 之前：Dobby/Ill2CppInterop 的 inline hook 在 PatchAll
+       阶段才写签名页，标志位需在那之前就位。纯诊断+解锁，失败零影响。 */
+    neb_r160_clear_cs_hard();
+    /* [R162] brk 代写开关必须在 mono_jit_init / PatchAll 之前就位（Dobby inline hook
+       在 PatchAll 阶段才触发，标志需在那之前设好）。纯开关，失败零影响。 */
+#if TARGET_OS_IPHONE && defined(__APPLE__)
+    neb_r162_init_brk();
+#endif
     MonoDomain *domain = mono_jit_init("NebulaHost");
     if (!domain) { hlog("[host] !! mono_jit_init failed"); free(dir); return NULL; }
     g_mono_ready = 1;   // 看门狗自此起可安全 GC
+    /* [R158] mono_jit_init 已装自家 SIGBUS/SIGSEGV handler —— 此刻链式覆盖它，
+       崩溃现场先打 fault 页权限再转发回 mono，终结 45 轮 fault 页盲区。 */
+    neb_r158_install_chained();
     // [R63] boot 线程是 mono 主线程，coop 挂起要求线程显式 mono_thread_attach 登记
     // safepoint 状态；否则本线程上轻量分配也易出问题。这里补 boot 线程自身
     // （幂等，mono_jit_init 后调用），对 boot 期的轻量分配（mono_jit_init/程序集加载）有益。
@@ -4675,6 +5127,7 @@ static void nebula_r56_schedule_execute(void) {
  * [R99b] 信号驱动闸门：等 Unity 打出 "Begin async loading MainMenu" 再冻结主线程。
  * ------------------------------------------------------------------------- */
 static void nebula_r99b_run_execute(void) {
+    nebula_r154_ensure_execute_only_rx();   /* [R154] Execute 前全地址空间补 execute-only 页 R 位 */
     nebula_r98_set_thread_qos(R98_QOS_USER_INTERACTIVE, "phaseB/PatchAll");
     nebula_enable_dobby_dllmap();           // 手动启动 dobby
     g_r56_domain = g_boot_domain;           // 手动 Execute 依赖（boot_bepinex 已设 g_r56_il2cpp_img）
