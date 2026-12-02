@@ -248,8 +248,16 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
     if (wr == KERN_SUCCESS) {
       kern_return_t rd = vm_read(self_task, (vm_address_t)address,
                                  (vm_size_t)buffer_size, &r158_data, &r158_out);
-      if (rd == KERN_SUCCESS && r158_out >= buffer_size &&
-          memcmp((const void *)r158_data, buffer, buffer_size) == 0) {
+      /* 手写逐字节比较：本文件不能 include <string.h>(撞 TINYSTL/string.h 无 size_t) */
+      bool r158_same = false;
+      if (rd == KERN_SUCCESS && r158_out >= buffer_size) {
+        const uint8_t *w = (const uint8_t *)r158_data;
+        r158_same = true;
+        for (uint32_t k = 0; k < buffer_size; k++) {
+          if (w[k] != buffer[k]) { r158_same = false; break; }
+        }
+      }
+      if (r158_same) {
         r158_done = 1;
         static int r158_reported = 0;
         if (!r158_reported) { r158_reported = 1;
