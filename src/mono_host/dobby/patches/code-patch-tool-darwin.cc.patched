@@ -304,19 +304,27 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
       }
     };
     get_region_info(remap_dest_page);
-    /* [R157 真修] 强制所有页走 remap 分支（dual-map 匿名副本写 + mach_vm_remap 覆盖）。
-       真机 R155/R156 铁证：崩溃页 0x116905000 是 UnityFramework __TEXT 已签名页，
-       max_prot=5/share_mode=2 —— 旧判断 (orig_max_prot!=5 && share!=2) 把它判为
-       is_enable_remap=0，走 else 分支原地 vm_protect(RW|COPY)+memcpy 改写【已签名】
-       的 __TEXT 页 -> 代码签名 hash 失效 -> 后台 Unity pthread 执行到该页即 SIGBUS
-       (Memory around PC 打不出字节 = 页校验失败不可读)。
-       45 轮所有修复(dual-map 别名表/补X/补R/冻结/防嵌套)全作用在 mono JIT 页
-       (0x3xxxxx/0x166bd, max=7/share=1 走 remap)，从未覆盖这条签名页原地写路径。
-       签名页必须与 JIT 页一样走 remap：在匿名副本页写 trampoline，再 mach_vm_remap
-       覆盖到目标地址，原签名页从不被原地改写 -> 不破坏 code signature -> 不 SIGBUS。
-       0 降级、不碰模组 DLL、保留 PC 联机。 */
-    is_enable_remap = 1;
-    DEBUG_LOG("[R157] force remap for %p (orig_max_prot=%d share=%d)", address, orig_max_prot, share_mode);
+    /* [R159 真修] 按页可写性分流：只有【可写 JIT 页】走 remap；【只读/签名 __TEXT 页】
+       禁止 remap，改走 else 原地 vm_protect(RW|COPY)+memcpy+恢复 R+X（包在 R146 冻结窗口）。
+
+       R157「强制所有页 remap」是 R158 崩页 prot=0/max=0 的直接制造者，已证伪：
+       真机 R158 BUILD=859386f6b85f，[R158] fault页=0x118dfc000 prot=0x0 max=0x0 R/W/X=0
+       ——mach_vm_remap(VM_FLAGS_OVERWRITE|FIXED) 落到不可覆写的签名 __TEXT 页时，
+       内核 vm_map_copy_overwrite 对 !vm_map_entry_is_overwritable 的 entry 返回
+       KERN_PROTECTION_FAILURE，但 OVERWRITE 已先把目标 entry 的页表项拆掉，失败路径
+       不回填 -> 该页停在 prot=0/max=0 死状态；后台 Unity pthread 取指此页即 SIGBUS。
+       内核源码实证（xnu osfmk/vm/vm_user.c: vm_write->mach_vm_write->vm_map_copy_overwrite；
+       vm_map.c 对 entry->protection 无 VM_PROT_WRITE 返回 KERN_PROTECTION_FAILURE）。
+
+       R155（不 remap）真机崩页还是 prot=0x5/max=0x7 正常页；R157（强制 remap）崩页
+       变成 prot=0/max=0 死页 —— 铁证 remap 才是破坏者，原地写页表项从未被清成 0。
+       故签名页必须避开 remap。原地写虽短暂改 W 位，但 (1)R146 冻结包住 RW->写->RX
+       全程，(2)恢复用 orig_prot(R+X) 且 ensure_rrx 兜底补 R|X，(3)不触碰页表项映射
+       关系,不会留下 prot=0 死页。0 降级、不碰模组 DLL、保留 PC 联机、跨设备/iOS 版本。 */
+    bool page_writable = (orig_max_prot & VM_PROT_WRITE) != 0;
+    is_enable_remap = page_writable ? 1 : 0;
+    DEBUG_LOG("[R159] page %p max_prot=%d share=%d -> %s", address, orig_max_prot, share_mode,
+              is_enable_remap ? "remap(writable JIT)" : "inplace(readonly/signed)");
     (void)orig_prot;
   }
   if (is_enable_remap == 1) {
