@@ -251,12 +251,20 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
       }
     };
     get_region_info(remap_dest_page);
-    if (orig_max_prot != 5 && share_mode != 2) {
-      is_enable_remap = 1;
-    } else {
-      is_enable_remap = 0;
-      DEBUG_LOG("code patch %p won't use remap", address);
-    }
+    /* [R157 真修] 强制所有页走 remap 分支（dual-map 匿名副本写 + mach_vm_remap 覆盖）。
+       真机 R155/R156 铁证：崩溃页 0x116905000 是 UnityFramework __TEXT 已签名页，
+       max_prot=5/share_mode=2 —— 旧判断 (orig_max_prot!=5 && share!=2) 把它判为
+       is_enable_remap=0，走 else 分支原地 vm_protect(RW|COPY)+memcpy 改写【已签名】
+       的 __TEXT 页 -> 代码签名 hash 失效 -> 后台 Unity pthread 执行到该页即 SIGBUS
+       (Memory around PC 打不出字节 = 页校验失败不可读)。
+       45 轮所有修复(dual-map 别名表/补X/补R/冻结/防嵌套)全作用在 mono JIT 页
+       (0x3xxxxx/0x166bd, max=7/share=1 走 remap)，从未覆盖这条签名页原地写路径。
+       签名页必须与 JIT 页一样走 remap：在匿名副本页写 trampoline，再 mach_vm_remap
+       覆盖到目标地址，原签名页从不被原地改写 -> 不破坏 code signature -> 不 SIGBUS。
+       0 降级、不碰模组 DLL、保留 PC 联机。 */
+    is_enable_remap = 1;
+    DEBUG_LOG("[R157] force remap for %p (orig_max_prot=%d share=%d)", address, orig_max_prot, share_mode);
+    (void)orig_prot;
   }
   if (is_enable_remap == 1) {
     addr_t remap_dummy_page = 0;
