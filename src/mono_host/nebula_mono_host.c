@@ -2559,6 +2559,14 @@ static int g_r158_chain_installed = 0;
 
 static void neb_r158_chained_handler(int sig, siginfo_t *si, void *ucv)
 {
+    /* 递归哨兵：mono handler 内部 double-fault 会二次进入本函数；第二次直接
+       转发默认处置，避免取证环节在已损坏的页上再次 vm_region 卡死。 */
+    static volatile sig_atomic_t r158_in = 0;
+    if (__sync_add_and_fetch(&r158_in, 1) > 1) {
+        struct sigaction d; memset(&d, 0, sizeof(d));
+        d.sa_handler = SIG_DFL; sigaction(sig, &d, NULL); raise(sig);
+        return;
+    }
     /* 先取证：fault 页真实权限。si_addr 对 SIGBUS/SIGSEGV 是故障虚拟地址。 */
     uintptr_t fa = si ? (uintptr_t)si->si_addr : 0;
     if (g_logfp && fa) {
@@ -2584,6 +2592,7 @@ static void neb_r158_chained_handler(int sig, siginfo_t *si, void *ucv)
         fflush(g_logfp);
     }
     /* 链式：转给 mono 原 handler，保持其 native stacktrace 报告不变。 */
+    __sync_sub_and_fetch(&r158_in, 1);   /* 取证完成，恢复正常后可重入 */
     struct sigaction *old = (sig == SIGBUS) ? &g_r158_old_bus : &g_r158_old_segv;
     if (old->sa_flags & SA_SIGINFO) {
         if (old->sa_sigaction) old->sa_sigaction(sig, si, ucv);
