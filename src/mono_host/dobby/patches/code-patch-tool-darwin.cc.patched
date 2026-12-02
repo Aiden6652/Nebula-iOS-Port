@@ -154,10 +154,14 @@ static void nebula_r148_ensure_rrx(addr_t page, addr_t hook_addr) {
            seq, g_r151_force_count, g_r151_readfail_count,
            (void *)hook_addr, info.protection, info.max_protection, info.share_mode,
            w[0], w[1], w[2]);
-  if (!lost_r && !lost_x) return;
+  /* [R155] arm64(含APRR) 修正：vm_region 的 protection 字段【不反映】APRR execute-only
+     硬件真状态——读回 0x5(R+X) 仍可能是硬件 execute-only。R154 xonly=0 / R151 force=0
+     都是该字段的假象；R148 的 if(!lost_r&&!lost_x)return 让 40 轮从未真正补过 R。
+     改为无条件 re-protect：已 R+X 页为 no-op，execute-only 页被强制恢复可读。 */
+  (void)lost_r; (void)lost_x;
 
-  /* [R148 真修] inline hook 跳板页必须同时具备 R+X：缺 X 无法取指，缺 R 无法读跳板内嵌
-     literal(ldr x17,[pc,#8])。R147 只补 X，漏了 execute-only(--X) 的 R 位。 */
+  /* inline hook 跳板页必须同时具备 R+X：缺 X 无法取指，缺 R 无法读跳板内嵌
+     literal(ldr x17,[pc,#8])。无条件 re-protect 成 max|R|X。 */
   __sync_add_and_fetch(&g_r151_force_count, 1);
   vm_prot_t want = (vm_prot_t)(info.max_protection | VM_PROT_READ | VM_PROT_EXECUTE);
   /* [R151 真修] mach_vm_protect 会改代码页页表项 —— R148 放在冻结窗口外，

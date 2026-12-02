@@ -3510,8 +3510,10 @@ static void nebula_r154_ensure_execute_only_rx(void) {
         if (kr != KERN_SUCCESS || sz == 0) break;
         regions++;
         bool has_x = !!(bi.protection & VM_PROT_EXECUTE);
-        bool has_r = !!(bi.protection & VM_PROT_READ);
-        bool need_r = has_x && !has_r;              /* execute-only 特征：可执行但不可读 */
+        /* [R155] arm64(含APRR)：protection 字段【不反映】APRR execute-only 硬件真状态，
+           字段显示 R+X(0x5) 仍可能是硬件 execute-only。R154 xonly=0 是该字段假象。
+           改为对所有可执行 region 无条件 re-protect 成 R+X（已 R+X 页为 no-op）。 */
+        bool need_r = has_x;
         if (need_r) {
             xonly++;
             /* target = 现权限 + R，且不超过 max；保留 X，绝不减权限 */
@@ -3928,6 +3930,11 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r154] 根因(不变)：arm64e(AprR)代码页execute-only(--X无R)，detour跳板 ldr x17,[pc,#8] 从页内literal读地址=数据读execute-only页->SIGSEGV。R146~R153全打偏(补X/补R/冻结/防嵌套/段扫描)。\\n");
         hlog("[host][r154] 修法(0降级·不碰DLL·跨版本/设备/iOS)：用vm_region_64逐region遍历整个地址空间，对所有『有X无R』的execute-only页补R位(只加R·不改字节·不降X·不碰W^X)，打[R154]行+聚合计数。与段名无关，凡execute-only页必命中。\\n");
         hlog("[host][r154] 真机验收：boot出现本banner；[R154] 汇总: regions=N xonly=M fixed=K；若xonly>=1且fixed>=1则已补R；不再SIGSEGV于0x...BAFC；进大厅+音乐；PatchAll seq=160。若xonly=0则证明崩页非execute-only(是dual-map remap换坏页表项或Il2CppInterop detour其他路径)，转查SIGSEGV栈dual-map JIT页。\\n");
+        hlog("[host][r155] ===== R155 0降级真修：APRR execute-only 字段假象→无条件 re-protect R+X =====\\n");
+        hlog("[host][r155] 决定性纠正(用户)：M4双架构(arm64+arm64e)，但AU以arm64(非e)运行——arm64一样有APRR(ARMv8.2+)，execute-only页机制成立。R148~R154全盘否定的前提『arm64没APRR』是错的。\\n");
+        hlog("[host][r155] 真根因：vm_region/mach_vm_region 的 protection 字段【不反映】APRR execute-only 硬件真状态——字段读回0x5(R+X)仍可能是硬件 execute-only。R154实测 xonly=0、R151 force=0 全是该字段假象，从不是『没有execute-only页』。R148 的 if(!lost_r&&!lost_x)return 用同一字段判断，恒false→40轮从未真正补过R。\\n");
+        hlog("[host][r155] 修法(0降级·不碰DLL·跨版本/设备/iOS)：①DobbyCodePatch 的 nebula_r148_ensure_rrx 去掉字段早退，无条件 mach_vm_protect 跳板页成 max|R|X(已RX为no-op·execute-only被强制恢复可读)；②host 的 nebula_r154 扫描去掉 has_r 判断，对所有 has_x region 无条件 re-protect R+X。不再信 protection 字段。\\n");
+        hlog("[host][r155] 真机验收：boot出现本banner；PatchAll跑满seq≈160；不再SIGBUS/SIGSEGV于0x...d88/BAFC；进大厅+有音乐；[R151-DIAG] 里 force 计数可>0(证明真的补了R)。\\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
