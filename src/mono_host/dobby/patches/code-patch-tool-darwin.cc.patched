@@ -256,18 +256,32 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
 #if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
   extern int nebula_brk_enabled;
   if (nebula_brk_enabled) {
+    /* [R163-DIAG] app 侧打点，纯诊断零行为改变：brk 代写每块的 PRE/POST。
+       PRE 打在 brk 之前 —— 若脚本没接住 brk（没写回/没 PC+4）进程会卡在 brk 上，
+       此时 PRE 有而 POST 无，日志里最后一条 PRE 即精确卡点，不再依赖脚本日志。
+       printf 走 stdout->[mono-out]->nebula_host.txt（R151/R158 已验证此通道）。 */
+    static unsigned long r163_brk_no = 0;
+    unsigned long my_no = __atomic_add_fetch(&r163_brk_no, 1UL, __ATOMIC_RELAXED);
     const size_t kBrkChunk = 0x4000;  /* 16KB，对齐 Geode.js 的 CHUNK_SIZE，避免大块卡死 */
     const uint8_t *src = buffer;
     addr_t dst = (addr_t)address;
     uint32_t left = buffer_size;
+    int part = 0;
+    printf("[R163-DIAG] brk#%lu enter address=%p size=%u\n",
+           my_no, address, (unsigned)buffer_size);
     while (left > 0) {
       size_t n = left > kBrkChunk ? kBrkChunk : (size_t)left;
+      printf("[R163-DIAG] brk#%lu.%d PRE  dest=%p src=%p n=%zu left=%u\n",
+             my_no, part, (void *)dst, (void *)src, n, left);
       nebula_break_write((void *)dst, (void *)src, n);
+      printf("[R163-DIAG] brk#%lu.%d POST (script wrote back + pc+4)\n", my_no, part);
       src += n;
       dst += n;
       left -= (uint32_t)n;
+      part++;
     }
     ClearCache(address, (void *)((addr_t)address + buffer_size));
+    printf("[R163-DIAG] brk#%lu done return 0\n", my_no);
     return 0;
   }
 #endif
