@@ -3032,6 +3032,17 @@ int nebula_brk_enabled = 0;
 
 static int neb_r162_is_attached(void)
 {
+    /* [R162c 真修] 判据从 P_TRACED 改成 CS_DEBUGGED：
+       R162b 真机铁证：csflags=0x32003005 CS_DEBUGGED=1（StikDebug 已 attach），
+       但 P_TRACED=0 → 误判"未 attach" → brk 没启用 → 走回 R158 旧路径 → SIGBUS。
+       根因：StikDebug 走 mach task port + 异常端口 attach，不设置 ptrace 的
+       P_TRACED 标志。CS_DEBUGGED 才是内核认的"本进程被调试器持有"权威位。
+       主判据 CS_DEBUGGED；P_TRACED 保留为 ptrace 式调试器兜底。 */
+    int csflags = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &csflags, sizeof(csflags)) == 0 &&
+        (csflags & CS_DEBUGGED))
+        return 1;
+
     struct kinfo_proc info;
     memset(&info, 0, sizeof(info));
     size_t len = sizeof(info);
@@ -3058,11 +3069,11 @@ static void neb_r162_init_brk(void)
     int attached = neb_r162_is_attached();
     nebula_brk_enabled = attached ? 1 : 0;
     if (attached)
-        hlog("[host][r162] ★ brk #0x70 调试器代写已自动启用（检测到 P_TRACED，"
+        hlog("[host][r162] ★ brk #0x70 调试器代写已自动启用（检测到调试器 attach：CS_DEBUGGED/P_TRACED，"
              "StikDebug 脚本已 attach）—— 玩家无需设环境变量，全自动");
     else
-        hlog("[host][r162] brk 代写未启用（未被调试器 attach）—— Dobby 走 R158/R159 原有写页路径；"
-             "用 StikDebug \"Enable JIT and run script\" 启动本 App 即自动启用");
+        hlog("[host][r162] brk 代写未启用（CS_DEBUGGED=0 且 P_TRACED=0，未被调试器 attach）—— "
+             "Dobby 走 R158/R159 原有写页路径；用 StikDebug \"Enable JIT and run script\" 启动本 App 即自动启用");
 }
 #else
 /* 非 iOS：Dobby 的 brk 分支不编译，符号无需定义 */
