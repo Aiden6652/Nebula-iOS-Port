@@ -575,6 +575,26 @@ if command -v dotnet >/dev/null 2>&1; then
     echo "   [R135] ✗ 找不到 $D135_PROJ 或 $IIR134，拒绝产出" >&2; exit 1
   fi
 
+  # [R169] 0降级真修：根治 Il2CppException.BuildMessage 空指针 SIGSEGV（iOS/mono 跨版本/设备通用）。
+  #   真机 R167 抓栈铁证 T0b=SIGSEGV，pc ldr x1,[x1] x1=0，cctor 末行 Il2CppInterop.Runtime.Il2CppException。
+  #   BuildMessage 反编译实证：il2cpp_format_exception 拿到真实消息后，还 new Il2CppSystem.Exception +
+  #     val.ToString(false,true)；该 ToString 是 native method，其 NativeMethodInfoPtr 在
+  #     Il2CppSystem.Exception..cctor 里初始化，但该 cctor 被 R130 DEFER 白名单挡掉 -> 指针=0 ->
+  #     il2cpp_runtime_invoke(0,..) 解引用 method->methodPointer -> SIGSEGV。与 R123/R125/R132 同根因族。
+  #   修法：把 BuildMessage 坏链截断，在 Encoding.UTF8.GetString 之后直接 ret（保留真实异常消息，
+  #     去掉需坏 native method 的 IL2CPP stack trace 文本）。不碰 Il2CppSystem.Exception class pointer /
+  #     cctor / native 解析，不动 NOS 模组，与所有已生效补丁叠加不冲突。R91 内容指纹自动让设备重释放。
+  #   改的是 BEPINEX_CORE_DIR/Il2CppInterop.Runtime.dll，须在 blob 打包前、其余 interop 补丁后跑。
+  D169_PROJ="$ROOT/../../tools/patch_build_message/patch_build_message.csproj"
+  if [ -f "$D169_PROJ" ] && [ -f "$BEPINEX_CORE_DIR/Il2CppInterop.Runtime.dll" ]; then
+    echo "   [R169] Il2CppException.BuildMessage 坏链截断（根治异常消息空指针 SIGSEGV，0降级，幂等）..."
+    dotnet run --project "$D169_PROJ" -c Release -- \
+        "$BEPINEX_CORE_DIR"/Il2CppInterop.Runtime.dll || \
+      { echo "   [R169] ✗ BuildMessage 补丁失败/自检不过，拒绝产出会崩的包" >&2; exit 1; }
+  else
+    echo "   [R169] ✗ 找不到 $D169_PROJ 或 Il2CppInterop.Runtime.dll，拒绝产出" >&2; exit 1
+  fi
+
   # [R136] 0降级真修：RegisterTypeInIl2Cpp (class injection) 在 iOS ARM64 全崩。
   # [R137] R136 真机(BUILD=5191ae45131c)复盘：Sequence contains no elements 消失、PatchAll seq=164 ok=161，
   # [R138] R137 真机(BUILD=60f6e19b18fd)复盘：Setup 全跑完(PatchAll seq=160 ok=158, Sequence/ElementAt 均消失)，
