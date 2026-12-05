@@ -2,12 +2,11 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net6.0</TargetFramework>
+    <RollForward>LatestMajor</RollForward>
     <Nullable>disable</Nullable>
-    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>patch_build_message</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="Mono.Cecil">
-      <HintPath>/tmp/Nebula-iOS-Port/src/mono_host/bepinex-core/Mono.Cecil.dll</HintPath>
-    </Reference>
+    <Reference Include="Mono.Cecil"><HintPath>../../src/mono_host/bepinex-core/Mono.Cecil.dll</HintPath></Reference>
   </ItemGroup>
 </Project>
