@@ -4320,6 +4320,12 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r169] 根因（与 R123/R125/R132 同族）：BuildMessage 调 new Il2CppSystem.Exception + val.ToString(false,true)；该 ToString 是 native method，NativeMethodInfoPtr 之于 Il2CppSystem.Exception..cctor 初始化，而该 cctor 被 R130 白名单 DEFER 成 no-op -> 指针=0 -> il2cpp_runtime_invoke(0) 解引用 method->methodPointer -> SIGSEGV。转换器构造异常消息时自己崩，与 brk/脚本/签名页/PatchAll 主逻辑无关。");
         hlog("[host][r169] 修法：构建期 patch Il2CppInterop.Runtime.dll 的 BuildMessage，截断坏链，在 Encoding.UTF8.GetString 后直接 ret —— 保留 il2cpp_format_exception 的真实异常消息，去掉需坏 native method 的 IL2CPP stack trace 文本。R91 内容指纹自动让设备重释放 interop，无需手动操作。");
         hlog("[host][r169] 真机验收：boot 出现本 banner；不再崩于 Il2CppException cctor / seq≈164；PatchAll 跑满、sceneLoaded 注册完成、进 NOS 大厅；brk 代写仍由 R163 dylib 负责（dylib 本体未改）。");
+        hlog("[host][r170] ===== 包络式根治：BuildMessage 纯托管化（纠正 R169 base 判断误解，iOS/mono 跨版本/设备通用）=====");
+        hlog("[host][r170] 真机 BUILD=0baa9de：R169 生效(PatchAll 满 seq=160 ok=158)，但仍崩在 cctor-init Il2CppException 之后 pc=0x3012773e2c(mono JIT 段)。");
+        hlog("[host][r170] 纠正：Cecil 元数据权威 Il2CppException : System.Exception(纯托管)，构造 base(BuildMessage)->System.Exception::.ctor(string) 无 native 依赖，R169 所述 base 坏链不成立；ilspycmd 把两个 namespace 的 Exception 都简写误导了。");
+        hlog("[host][r170] 残留唯一 native 调用=il2cpp_format_exception(裸 P/Invoke，不受 R123/R125 il2cpp_runtime_invoke wrapper 保护)。");
+        hlog("[host][r170] 修法：构建期把 BuildMessage 改成完全纯托管——保留 ParseMessageHook 逃生口(if hook!=null return hook(exc))，其余分支直接返回固定串，零 native 调用。包络式覆盖 format_exception 内部/下游全部崩点，不赌单条指令。异常消息文本退化玩家零感知，不动 NOS/IPA/PC。");
+        hlog("[host][r170] 真机验收：boot 出现本 banner；不再崩于 cctor-init Il2CppException 之后；PatchAll 保持跑满 seq≈160；sceneLoaded 注册完成、进 NOS 大厅 + 背景音乐；PC 联机保留。");
     }
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE

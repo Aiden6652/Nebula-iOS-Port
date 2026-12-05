@@ -595,6 +595,26 @@ if command -v dotnet >/dev/null 2>&1; then
     echo "   [R169] ✗ 找不到 $D169_PROJ 或 Il2CppInterop.Runtime.dll，拒绝产出" >&2; exit 1
   fi
 
+  # [R170] 包络式根治 Il2CppException.BuildMessage 残留 native 崩点（0降级·跨版本/设备/iOS·幂等）。
+  #   真机 BUILD=0baa9de：R169 生效（PatchAll 跑满 seq=160 ok=158），但仍崩在
+  #     cctor-init Il2CppException 之后，pc=0x3012773e2c(mono JIT 段)。R115 判据指向此类。
+  #   纠正：Cecil 元数据权威 Il2CppException : System.Exception(纯托管)，构造无 native 依赖，
+  #     "base 构造坏链"不成立。R169 补丁版 BuildMessage 唯一残留 native 调用是
+  #     il2cpp_format_exception(裸 P/Invoke，不受 R123/R125 il2cpp_runtime_invoke wrapper 保护)。
+  #   修法：BuildMessage 彻底纯托管化——保留 ParseMessageHook 逃生口，其余分支直接返回固定串，
+  #     零 native 调用，无论具体崩在 format_exception 内部还是下游全部消除（包络式，不赌单条指令）。
+  #   不动 NOS/IPA/PC(构建期 patch，PC 用 NuGet 原版)，异常消息文本退化玩家零感知。
+  #   必须在 R169 之后、blob 打包之前跑。
+  D170_PROJ="$ROOT/../../tools/patch_build_message_pure/patch_build_message_pure.csproj"
+  if [ -f "$D170_PROJ" ] && [ -f "$BEPINEX_CORE_DIR/Il2CppInterop.Runtime.dll" ]; then
+    echo "   [R170] BuildMessage 纯托管化（ParseMessageHook 保留 + 零 native，包络式根治，幂等）..."
+    dotnet run --project "$D170_PROJ" -c Release -- \
+        "$BEPINEX_CORE_DIR"/Il2CppInterop.Runtime.dll || \
+      { echo "   [R170] ✗ BuildMessage 纯托管化失败/自检不过，拒绝产出会崩的包" >&2; exit 1; }
+  else
+    echo "   [R170] ✗ 找不到 $D170_PROJ 或 Il2CppInterop.Runtime.dll，拒绝产出" >&2; exit 1
+  fi
+
   # [R136] 0降级真修：RegisterTypeInIl2Cpp (class injection) 在 iOS ARM64 全崩。
   # [R137] R136 真机(BUILD=5191ae45131c)复盘：Sequence contains no elements 消失、PatchAll seq=164 ok=161，
   # [R138] R137 真机(BUILD=60f6e19b18fd)复盘：Setup 全跑完(PatchAll seq=160 ok=158, Sequence/ElementAt 均消失)，
