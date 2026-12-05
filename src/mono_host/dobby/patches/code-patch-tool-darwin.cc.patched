@@ -269,19 +269,54 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
     int part = 0;
     printf("[R163-DIAG] brk#%lu enter address=%p size=%u\n",
            my_no, address, (unsigned)buffer_size);
+    /* [R175 dylib 自写优先] 不是所有页都必须靠调试器代写：
+       CS_DEBUGGED 态下 vm_write 对【可写 JIT 页 / 已授权页】内核直接放行，
+       这类页 dylib 自己写+读回校验即可，无需发 brk 占用 JS 脚本。
+       只有 vm_write 真写不了的【只读签名 __TEXT 页】才发 brk 交给 StikDebug。
+       这样 332 次 brk 里能自写的部分全部省掉，JS 压力骤降、不再卡死/双崩；
+       必须代写的签名页行为与 R163 逐字节一致。日志全部保留。 */
+    int r175_self = 0, r175_brk = 0;
     while (left > 0) {
       size_t n = left > kBrkChunk ? kBrkChunk : (size_t)left;
-      printf("[R163-DIAG] brk#%lu.%d PRE  dest=%p src=%p n=%zu left=%u\n",
-             my_no, part, (void *)dst, (void *)src, n, left);
-      nebula_break_write((void *)dst, (void *)src, n);
-      printf("[R163-DIAG] brk#%lu.%d POST (script wrote back + pc+4)\n", my_no, part);
+      bool wrote_self = false;
+      vm_offset_t r175_data = 0;
+      mach_msg_type_number_t r175_out = 0;
+      kern_return_t wr = vm_write(self_task, (vm_address_t)dst,
+                                  (vm_offset_t)(uintptr_t)src,
+                                  (mach_msg_type_number_t)n);
+      if (wr == KERN_SUCCESS) {
+        kern_return_t rd = vm_read(self_task, (vm_address_t)dst, (vm_size_t)n,
+                                   &r175_data, &r175_out);
+        if (rd == KERN_SUCCESS && r175_out >= n) {
+          const uint8_t *chk = (const uint8_t *)r175_data;
+          wrote_self = true;
+          for (size_t k = 0; k < n; k++) {
+            if (chk[k] != src[k]) { wrote_self = false; break; }
+          }
+        }
+        if (r175_data) vm_deallocate(self_task, r175_data, r175_out);
+      }
+      if (wrote_self) {
+        r175_self++;
+      } else {
+        /* 签名页：vm_write 不放行，走原 R163 brk 代写，行为一字不变 */
+        printf("[R163-DIAG] brk#%lu.%d PRE  dest=%p src=%p n=%zu left=%u\n",
+               my_no, part, (void *)dst, (void *)src, n, left);
+        nebula_break_write((void *)dst, (void *)src, n);
+        printf("[R163-DIAG] brk#%lu.%d POST (script wrote back + pc+4)\n", my_no, part);
+        r175_brk++;
+      }
       src += n;
       dst += n;
       left -= (uint32_t)n;
       part++;
     }
     ClearCache(address, (void *)((addr_t)address + buffer_size));
-    printf("[R163-DIAG] brk#%lu done return 0\n", my_no);
+    static unsigned long r175_total_self = 0, r175_total_brk = 0;
+    __atomic_add_fetch(&r175_total_self, (unsigned long)r175_self, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&r175_total_brk, (unsigned long)r175_brk, __ATOMIC_RELAXED);
+    printf("[R175] brk#%lu done self=%d brk=%d (累计 self=%lu brk=%lu) return 0\n",
+           my_no, r175_self, r175_brk, r175_total_self, r175_total_brk);
     return 0;
   }
 #endif
