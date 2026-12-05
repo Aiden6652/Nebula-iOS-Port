@@ -4315,6 +4315,11 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r90] 根因：被 JIT 的方法所属 assembly 的 FieldMarshal(0x0D) 表列宽非法（元数据损坏 / 堆尺寸错位 / 表行列布局算错），mono 原版在 mono_metadata_decode_row_col_raw 里列宽不是 1/2/4 就 g_assert_not_reached() 直接 SIGSEGV。多为 Il2CppInterop 运行时生成 / Cecil 重写的程序集（设备端 131 个 interop dll 还被宿主强制复用旧版、可能 out-of-date）");
         hlog("[host][r90] 修法（在自编译 mono 源码 metadata.c）：① decode_row_col_raw 列宽非法(default) 由 g_assert_not_reached() 改 return 0（不崩不野指针）；② get_marshal_info 在 FieldMarshal.NativeType 列宽非法时先 g_warning 打出 image 名再 return NULL（=该字段无封送信息），便于定位元凶。此崩与 JIT 无关（用户调试型 JIT 已生效），也与 facade/Marshal 无关");
         hlog("[host][r90] 真机验收：不再出现 Got a SIGSEGV + mono_metadata_decode_row_col_raw.cold.2；若仍崩，看 [Nebula] FieldMarshal.NativeType 列宽非法(...) 告警里的 image= 是哪个程序集，那就是要重生成/修的那份元数据");
+        hlog("[host][r169] ===== 0降级真修：Il2CppException.BuildMessage 空指针 SIGSEGV（iOS/mono 跨版本/设备通用，属 interop 补丁非模组改动）=====");
+        hlog("[host][r169] 真机 R167 抓栈铁证：T0b=SIGSEGV，pc ldr x1,[x1] x1=0，cctor 末行 Il2CppInterop.Runtime.Il2CppException。");
+        hlog("[host][r169] 根因（与 R123/R125/R132 同族）：BuildMessage 调 new Il2CppSystem.Exception + val.ToString(false,true)；该 ToString 是 native method，NativeMethodInfoPtr 之于 Il2CppSystem.Exception..cctor 初始化，而该 cctor 被 R130 白名单 DEFER 成 no-op -> 指针=0 -> il2cpp_runtime_invoke(0) 解引用 method->methodPointer -> SIGSEGV。转换器构造异常消息时自己崩，与 brk/脚本/签名页/PatchAll 主逻辑无关。");
+        hlog("[host][r169] 修法：构建期 patch Il2CppInterop.Runtime.dll 的 BuildMessage，截断坏链，在 Encoding.UTF8.GetString 后直接 ret —— 保留 il2cpp_format_exception 的真实异常消息，去掉需坏 native method 的 IL2CPP stack trace 文本。R91 内容指纹自动让设备重释放 interop，无需手动操作。");
+        hlog("[host][r169] 真机验收：boot 出现本 banner；不再崩于 Il2CppException cctor / seq≈164；PatchAll 跑满、sceneLoaded 注册完成、进 NOS 大厅；brk 代写仍由 R163 dylib 负责（dylib 本体未改）。");
     }
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
