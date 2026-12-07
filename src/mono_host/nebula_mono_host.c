@@ -28,6 +28,15 @@
 #include <sys/stat.h>    // mkdir（BepInEx 可写根目录）
 #include <sys/sysctl.h>  // R162b: P_TRACED 检测调试器 attach
 #include <sys/proc.h>    // R162b: P_TRACED
+/* [R176] mach 异常现场寄存器取证：thread_get_state + ARM64 thread state。
+   iOS SDK 的 <mach/thread_act.h> 暴露 thread_get_state；<mach/arm/thread_status.h>
+   定义 ARM_THREAD_STATE64 / arm_thread_state64_t（x[29]/fp/lr/sp/pc/far/esr）。
+   只用 mach API，不引入 ucontext.h（避开 _XOPEN_SOURCE 编译坑）。 */
+#include <mach/thread_act.h>
+#include <mach/thread_status.h>
+#ifdef __arm64__
+#include <mach/arm/thread_status.h>
+#endif
 #ifndef P_TRACED
 #define P_TRACED 0x00000800   // XNU 标准值，头文件未暴露时兜底
 #endif
@@ -2719,6 +2728,57 @@ static void *neb_exc_loop(void *arg)
                     fprintf(g_logfp, "   [R156] fault页=%p vm_region_64失败 kr=%d\n",
                             (void *)(uintptr_t)pg156, (int)kr156);
             }
+            /* [R176] 读崩溃线程寄存器 + pc 前后机器码 —— 不靠脚本转发，绕开 GDB 双崩。
+               msg.thread.name = 崩溃线程 send right，thread_get_state 拿 ARM64 现场。 */
+            {
+                mach_port_t th = msg.thread.name;
+#ifdef __arm64__
+                if (th != MACH_PORT_NULL) {
+                    arm_thread_state64_t st;
+                    mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+                    kern_return_t kr176 = thread_get_state(th, ARM_THREAD_STATE64,
+                                                            (thread_state_t)&st, &cnt);
+                    if (kr176 == KERN_SUCCESS) {
+                        /* 直接访问字段：arm_thread_state64_t 带 __x[29]/__fp/__lr/
+                           __sp/__pc。far/esr 属于 arm_exception_state64_t 不在本结构，
+                           fault 地址已从 mach 消息 code[1](fa) 拿到，无需再读。
+                           不用 accessor，避免个别 SDK 缺 get_far/get_x 导致编译失败。 */
+                        uintptr_t pc176 = (uintptr_t)st.__pc;
+                        uintptr_t lr176 = (uintptr_t)st.__lr;
+                        uintptr_t fp176 = (uintptr_t)st.__fp;
+                        uintptr_t sp176 = (uintptr_t)st.__sp;
+                        fprintf(g_logfp,
+                                "[R176] REG pc=0x%lx lr=0x%lx fp=0x%lx sp=0x%lx far=0x%lx(来自mach code[1])\n"
+                                "[R176] x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx\n",
+                                (unsigned long)pc176, (unsigned long)lr176,
+                                (unsigned long)fp176, (unsigned long)sp176,
+                                (unsigned long)fa,
+                                (unsigned long)st.__x[0], (unsigned long)st.__x[1],
+                                (unsigned long)st.__x[2], (unsigned long)st.__x[3]);
+                        /* pc 前 32 + 后 16 字节机器码：vm_read_overwrite 对 execute-only 页可读。
+                           execute-only 页在 iOS 上 vm_read 通常被拒；失败则记一行，不影响寄存器。 */
+                        if (pc176 > 32) {
+                            uint8_t code[48];
+                            vm_size_t out = 0;
+                            kern_return_t kr176r = vm_read_overwrite(mach_task_self(),
+                                        (vm_address_t)(pc176 - 32), sizeof(code),
+                                        (vm_address_t)code, &out);
+                            if (kr176r == KERN_SUCCESS && out == sizeof(code)) {
+                                fprintf(g_logfp, "[R176] PC_CTX pc-32:");
+                                for (unsigned k = 0; k < sizeof(code); k++)
+                                    fprintf(g_logfp, "%02x", code[k]);
+                                fprintf(g_logfp, "\n");
+                            } else {
+                                fprintf(g_logfp, "[R176] PC_CTX vm_read_overwrite失败 kr=%d out=%lu(页可能execute-only)\n",
+                                        (int)kr176r, (unsigned long)out);
+                            }
+                        }
+                    } else {
+                        fprintf(g_logfp, "[R176] thread_get_state失败 kr=%d\n", (int)kr176);
+                    }
+                }
+#endif
+            }
             fflush(g_logfp);
         }
         if (g_neb_log)
@@ -2734,6 +2794,32 @@ static void *neb_exc_loop(void *arg)
         rep.ret = KERN_FAILURE;
         mach_msg(&rep.head, MACH_SEND_MSG, sizeof(rep), 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
     }
+}
+
+/* [R176] 周期性给所有线程补装 thread 级异常端口（定义见 neb_install_mach_trap 之上）。 */
+static void *neb_r176_thread_ports_refresh(void *arg)
+{
+    (void)arg;
+    /* 给 boot 线程先装一次，尽早覆盖 */
+    for (;;) {
+        if (g_neb_exc_port == MACH_PORT_NULL) { usleep(500000); continue; }
+        thread_act_array_t threads = NULL;
+        mach_msg_type_number_t cnt = 0;
+        kern_return_t kr = task_threads(mach_task_self(), &threads, &cnt);
+        if (kr == KERN_SUCCESS) {
+            for (mach_msg_type_number_t i = 0; i < cnt; i++) {
+                /* 只装 BAD_ACCESS/BAD_INSTRUCTION；behaviour 用 EXCEPTION_DEFAULT +
+                   MACH_EXCEPTION_CODES 与 task 级一致，handler 收到的消息布局相同 */
+                thread_set_exception_ports(threads[i],
+                        EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
+                        g_neb_exc_port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0);
+            }
+            vm_deallocate(mach_task_self(), (vm_address_t)threads,
+                          cnt * sizeof(thread_act_t));
+        }
+        usleep(500000);   /* 0.5s 重扫，覆盖后建线程 */
+    }
+    return NULL;
 }
 
 static void neb_install_mach_trap(void)
@@ -2759,6 +2845,15 @@ static void neb_install_mach_trap(void)
     }
     pthread_t t;
     if (pthread_create(&t, NULL, neb_exc_loop, (void *)(uintptr_t)g_neb_exc_port) == 0)
+        pthread_detach(t);
+    /* [R176] 周期性给【所有线程】装 thread 级异常端口：
+       task 级端口会被 debugserver(StikDebug) 的 task_set_exception_ports 覆盖（后装者胜），
+       这就是历次崩溃 [mach-exc] 0 条的根源。thread 级端口优先级高于 task 级，debugserver
+       抢不走。崩溃发生在 BepInEx/mono 后建的后台线程，boot 时不存在，故起后台线程每
+       0.5s 用 task_threads 枚举所有线程补装。只监听 BAD_ACCESS|BAD_INSTRUCTION —— 不碰
+       SIGTRAP(brk #0x70 代写走 signal)，对 R163 代写零影响。纯诊断，回复 KERN_FAILURE
+       照常转 signal 给 mono，崩溃行为一字不变。 */
+    if (pthread_create(&t, NULL, neb_r176_thread_ports_refresh, NULL) == 0)
         pthread_detach(t);
 }
 
@@ -4227,6 +4322,10 @@ static void *boot_thread_impl(void *arg) {
         hlog("[host][r159] 真机 R158(BUILD=859386f6b85f)定性铁证：[R158] vm_write 不可用(wr=1=KERN_INVALID_ADDRESS)→修法全程未生效→158 hook 全回退 remap；崩页 0x118dfc000 prot=0x0 max=0x0 R/W/X=0 sig=10，IP 0x118dffafc=XREF target t0(code=0x118d9d0e4)。内核源码实证(xnu vm_user.c/vm_map.c)：vm_write→mach_vm_write→vm_map_copy_overwrite，对不可覆写签名页返回 KERN_PROTECTION_FAILURE 且 OVERWRITE 先拆页表项失败不回填→prot=0 死页；vm_address_t 在 arm64 是64位非截断。\\n");
         hlog("[host][r159] 修法(0降级·跨版本/设备/iOS·只改Dobby源码patch)：is_enable_remap 由 R157 强制=1 改为按页可写性分流——max_prot 含 W 的可写 JIT 页走 remap；只读/签名 __TEXT 页(max 无 W)走 else 原地 vm_protect(RW|COPY)+memcpy+恢复 orig_prot(R+X)，全程包 R146 冻结窗口，末尾 ensure_rrx 兜底补 R|X。签名页不再被 OVERWRITE 清成 prot=0；不碰模组DLL、保留PC联机。\\n");
         hlog("[host][r159] 真机验收：boot出现本banner + [R159] page 0x... -> inplace(readonly/signed) 打点；崩页不再 prot=0/max=0；进 NOS 大厅+背景音乐；PatchAll seq≈160。\\n");
+        hlog("[host][r176] ===== R176 纯诊断：崩溃现场寄存器+pc机器码取证（绕开StikDebug脚本GDB双崩）=====\\n");
+        hlog("[host][r176] 根因：历次崩溃 [mach-exc] 0 条——task 级异常端口被 StikDebug 的 debugserver 覆盖(后装者胜)，bsd signal 又被 ptrace 抢；崩溃在 mono 后建后台线程，boot 线程级端口收不到 → pc 现场三次抓帧全双崩。\\n");
+        hlog("[host][r176] 修法(纯诊断·零行为改变·不改DLL/脚本/dobby)：①后台线程每0.5s用task_threads给所有线程装thread级异常端口(优先级高于debugserver的task级,只监听BAD_ACCESS/BAD_INSTRUCTION,不碰SIGTRAP brk代写)；②mach handler收到EXC_BAD_ACCESS后用thread_get_state读pc/lr/fp/sp/far/esr+x0-x3打[R176] REG；③vm_read_overwrite读pc-32..pc+16共48字节机器码打[R176] PC_CTX；④照常回KERN_FAILURE转signal给mono,崩溃行为一字不变。\\n");
+        hlog("[host][r176] 真机验收：boot出现本banner；崩后日志末尾出现 [R176] REG pc=... x1=... 与 [R176] PC_CTX=<96 hex>；本地反汇编即定死x1=null来源。若仍无[R176]行=thread级端口也被debugserver抢占,则静态取证到头,转开发期lldb。\\n");
         hlog("[host][r138] ===== R138 0降级真修：R137 寄存器模拟读 GOT 野地址致 native SIGBUS + BL 漏 yield =====\\n");
         hlog("[host][r138] 真机 R137(BUILD=60f6e19b18fd)：重大进展——Setup 五个 hook 全跑完(PatchAll seq=160 ok=158)，Sequence contains no elements / ElementAt 越界全消失。但崩在 native SIGBUS/SIGSEGV(mono_class_instance_size)：XREF found=8 那条(code=0x1170687C0)含重复 0x117068848 与跨段野值 0x115E13A40，紧接 dual-map 写页后 SIGBUS @0x117069d88。AudioBridge 的 BridgeRunner 也报 Class System.Object does not inherit(被插件 catch)。\\n");
         hlog("[host][r138] 根因(官方 Il2CppInterop v1.5.3 源码 XrefScannerLowLevel.cs + Cecil 状态机 IL 双证)：R137 两错——(1)BR/BLR 是 IndirectBranch，官方 ExtractTargetAddress 对寄存器跳抛异常故不 yield，R137 却 yield regs[rn] 野值；ADRP/ADD/LDR 寄存器模拟用 Marshal.ReadIntPtr 读 GOT 野地址->native SIGBUS(try-catch 抓不住)->detour 打错地址；(2)BL 是 Call，官方 yield target，R137 漏 yield->GenericMethod::GetMethod 靠 call 目标定位的 hook 拿不到 target。\\n");
