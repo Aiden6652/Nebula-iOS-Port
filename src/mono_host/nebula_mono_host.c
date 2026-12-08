@@ -552,6 +552,31 @@ static void load_cfg(const char *dir) {
 
 // 必须在 mono_jit_init 之前调用才生效
 static void apply_gc_env(void) {
+    /* [R190 dylib 层根治 null deref · 不依赖脚本 C0b 转发] -------------------------
+       真机 6 次复现的崩点是 mono JIT 的 implicit null check：JIT 对字段/虚调用结果
+       生成 `ldr x1,[x1]`（x1=0），靠 SIGSEGV 触发 mono handler 转 NullReferenceException。
+       iOS 上有 StikDebug/Geode.js 附着时，debugserver 用 GDB `c` 把 SIGSEGV 吞掉，mono
+       handler 永远收不到 → null 解引用硬崩。R179 想用脚本 `C0b` 转发信号，但新版脚本
+       实测仍崩，且依赖脚本在后台不被冻结（多次 54s 断档已证伪）。
+
+       根治：让 mono JIT 根本不生成隐式 null check，改为显式 `cbz` 检查直接抛 NRE —— 
+       完全不产生 SIGSEGV，debugserver 无从干涉，与脚本/调试器/后台冻结全部解耦。
+       mono v8.0.32 支持 MONO_DEBUG=explicit-null-checks（mini-runtime.c L4206：
+       mini_parse_debug_option 里 "explicit-null-checks" → mini_debug_options.explicit_null_checks=TRUE
+       → mini.c: cfg->explicit_null_checks=TRUE → JIT 发射显式 null check）。
+       本变量必须在 mono_jit_init 之前设置（mini_parse_debug_options 在 jit_init 早期读）。
+       跨 iOS/mono/AU 版本通用，零 patch 具体方法、零 DLL 改动、零降级（只改 null check
+       的发射方式，语义一致： Guaranteed NRE at same points）。
+       与已有 MONO_GC_PARAMS 并存：MONO_DEBUG 和 MONO_GC_PARAMS 是不同变量，互不覆盖。 */
+    {
+        const char *prev = getenv("MONO_DEBUG");
+        if (!prev || !*prev) {
+            setenv("MONO_DEBUG", "explicit-null-checks", 1);
+            printf("[host][r190] MONO_DEBUG=explicit-null-checks → mono JIT 显式 null check（根治 ldr x1,[x1] 隐式解引用 SIGSEGV，不依赖脚本 C0b）\n");
+        } else {
+            printf("[host][r190] MONO_DEBUG 已设=%s（保留用户设置，未注入 explicit-null-checks）\n", prev);
+        }
+    }
     // [Nebula iOS 第十轮] 强制串行（非并发）major GC：
     // 默认 marksweep-conc 在并发标记阶段会把老年代页 mprotect 成只读，依赖
     // SIGSEGV 写屏障（managed 代码写 RO 页 → SIGSEGV → mono 处理器记录 card）。
