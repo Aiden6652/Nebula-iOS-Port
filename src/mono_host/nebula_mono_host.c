@@ -3000,13 +3000,24 @@ static void neb_capture_stdio(void)
     if (pthread_create(&t, NULL, neb_stdio_reader, NULL) == 0) pthread_detach(t);
 }
 
-/* 依次尝试若干可写位置建日志；游戏目录未必可写，不能只试一个 */
+/* 依次尝试若干可写位置建日志；游戏目录未必可写，不能只试一个
+   [R191] 崩溃现场防丢：上一版用 fopen(p,"w")，每次 dylib 启动都把上次日志
+   截断清零。StikDebug/AU 崩溃后重启再注入，崩溃现场就被这次启动冲掉，
+   导致用户两次都没有日志可查。改为：启动前把已有日志轮转为 <name>.prev，
+   本次用追加("a")写。这样崩掉那次的完整日志至少留在 .prev 里，下次可取证。 */
 static int log_try(const char *p){
     if (!p || !*p || g_logfp) return 0;
-    FILE *f = fopen(p, "w");
+    struct stat st;
+    if (stat(p, &st) == 0 && st.st_size > 0) {
+        char prev[PATH_MAX];
+        snprintf(prev, sizeof(prev), "%s.prev", p);
+        remove(prev);                 /* 删掉更旧的 .prev，避免 rename 覆盖失败 */
+        rename(p, prev);              /* 上一次（含崩溃现场）轮转为 .prev */
+    }
+    FILE *f = fopen(p, "a");          /* 追加，不截断 */
     if (!f) return 0;
     g_logfp = f;
-    hlog("[host] log -> %s", p);
+    hlog("[host] log -> %s (R191: 上次日志已轮转为 .prev，本次追加写)", p);
     return 1;
 }
 
