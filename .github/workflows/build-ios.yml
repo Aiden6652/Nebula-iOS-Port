@@ -19,7 +19,10 @@ concurrency:
 jobs:
   mono-ios:
     name: '1/2 从源码编译 mono iOS arm64（修 sdb trampoline）'
-    runs-on: macos-15
+    # macos-15 (arm64) 长期拥堵：job 排队 15 分钟未被分配即失败（run 48351002293）。
+    # 本流水线是标准 iOS 交叉编译（build.sh -os ios -arch arm64 / xcrun clang -arch arm64），
+    # Intel runner 同样能产出 arm64 产物，且队列空闲，改 intel 避开拥堵。
+    runs-on: macos-15-intel
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +65,7 @@ jobs:
   host-dylib:
     name: '2/2 交叉编译宿主 dylib → iOS arm64'
     needs: mono-ios
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
