@@ -26,6 +26,8 @@
 #include <pthread.h>
 #include <dirent.h>
 #include <sys/stat.h>    // mkdir（BepInEx 可写根目录）
+#include <fcntl.h>       // R193: open(O_WRONLY|O_CREAT|O_APPEND) 裸落盘打点
+#include <sys/time.h>    // R193: gettimeofday 时间戳，定位崩溃时序
 #include <sys/sysctl.h>  // R162b: P_TRACED 检测调试器 attach
 #include <sys/proc.h>    // R162b: P_TRACED
 /* [R176] mach 异常现场寄存器取证：thread_get_state + ARM64 thread state。
@@ -2476,6 +2478,60 @@ static os_log_t g_neb_log = NULL;
 static char      g_last_buf[1024];
 static const char *g_last_step = "(尚未执行任何步骤)";
 
+/* ===== [R193] 裸落盘「阶段打点」——专治「崩在 brk 前、零日志」=====
+ * 因果链（用户实测 AU+StikDebug 一起直接崩、没有 brk、三套日志全空）：
+ *   ① 脚本 log() 全挂在 cmd('c') 收到 stop(brk/SIGSEGV) 之后 → 没 brk = 零 stop = 零输出；
+ *   ② neb_crash/neb_jit_trap 是 BSD signal handler → 内核 SIGKILL 不进 handler；
+ *   ③ nebula_host.txt 拖到 boot_thread 很靠后才 log_try 建立 → 之前崩 = 文件都没建。
+ *   三套同时哑火，所以"再怎么加固都没日志"。
+ * 唯一能在 SIGKILL 前留痕的通道：constructor 第一行起，用裸 open/write/fsync 逐行落盘。
+ *   - 不依赖 brk / signal handler / debugserver 存活 / stdio 缓冲；
+ *   - 每写一行就 fsync 一步，内核秒杀磁盘上也留着"最后到达哪一步"；
+ *   - hlog 自动把每条原文转发进来，覆盖全部既有阶段点；
+ *   - constructor/os_log 之前的第一条也单独打，抓"崩在 boot 之前"。
+ * 文件：nebula_trace.txt（多候选路径，第一个可写者），每次启动追加一行 START 分隔。
+ * 纯诊断、零行为改变：写失败静默，绝不影响游戏/模组加载。 */
+static int g_trace_fd = -1;
+
+static void neb_trace_raw(const char *line, int len)
+{
+    if (len <= 0) return;
+    ssize_t w = write(g_trace_fd, line, (size_t)len);
+    (void)w;
+    fsync(g_trace_fd);   /* 关键：写一步刷一步，SIGKILL 前必落盘 */
+}
+
+static void neb_trace(const char *msg)
+{
+    if (g_trace_fd < 0) {
+        /* 只试可写容器路径；constructor 阶段 HOME 可能还没(setenv)好，故多候选。
+           两个栈 buffer 交替用，绝不 strdup/free 静态串（否则 free 常量区直接崩）。 */
+        char p0[PATH_MAX], p1[PATH_MAX];
+        const char *cands[6]; int n = 0;
+        const char *home = getenv("HOME");
+        if (home && *home) {
+            snprintf(p0, sizeof(p0), "%s/Documents/nebula_trace.txt", home);       cands[n++] = p0;
+            snprintf(p1, sizeof(p1), "%s/Library/Caches/nebula_trace.txt", home);  cands[n++] = p1;
+        }
+        cands[n++] = "/var/mobile/Documents/nebula_trace.txt";
+        cands[n++] = "/var/mobile/Library/Caches/nebula_trace.txt";
+        cands[n++] = "/tmp/nebula_trace.txt";
+        for (int i = 0; i < n; i++) {
+            int fd = open(cands[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) { g_trace_fd = fd; break; }
+        }
+        if (g_trace_fd < 0) return;   /* 一个都写不了 → 静默放弃，零影响 */
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    char buf[1536];
+    int len = snprintf(buf, sizeof(buf), "[%ld.%06ld][pid %d] %s\n",
+                       (long)tv.tv_sec, (long)tv.tv_usec, (int)getpid(),
+                       msg ? msg : "(null)");
+    if (len > (int)sizeof(buf)) len = (int)sizeof(buf);
+    neb_trace_raw(buf, len);
+}
+
 static void hlog(const char *fmt, ...)
 {
     va_list ap;
@@ -2483,6 +2539,7 @@ static void hlog(const char *fmt, ...)
     vsnprintf(g_last_buf, sizeof(g_last_buf), fmt, ap);
     va_end(ap);
     g_last_step = g_last_buf;
+    neb_trace(g_last_buf);   /* [R193] 每条日志自动裸落盘（先于 os_log/文件/stdout） */
     if (g_neb_log) os_log(g_neb_log, "%{public}s", g_last_buf);
     if (g_logfp)   { fprintf(g_logfp, "%s\n", g_last_buf); fflush(g_logfp); }
     printf("%s\n", g_last_buf); fflush(stdout);
@@ -4245,6 +4302,7 @@ static volatile int g_boot_complete = 0;
 
 static void *boot_thread_impl(void *arg) {
     (void)arg;
+    neb_trace("[host][R193] boot_thread_impl 进入");
     hlog("[host] boot thread started");
     // 全球化：默认 invariant 模式，避免 iOS 上缺 icudt.dat 崩溃（游戏模组走 UTF-8，不受影响）。
     // 若要完整文化格式化，放 icudt.dat 到 dylib 同目录并删此行。
@@ -4587,6 +4645,7 @@ static void *boot_thread_impl(void *arg) {
     // libSystem.*.dylib（getenv/文件IO/加密/压缩/TLS），避免 DllNotFoundException。
     nebula_setup_native_dllmaps(dir);
 
+    neb_trace("[host][R193] 到达 mono_jit_init 前（JIT 闸门之前）");
     hlog("[host] step: mono_jit_init ...");
 
     // 先做 JIT 能力闸门：没 JIT 必崩在 mono_jit_init（标准/pro 都一样）。
@@ -4622,7 +4681,9 @@ static void *boot_thread_impl(void *arg) {
 #if TARGET_OS_IPHONE && defined(__APPLE__)
     neb_r162_init_brk();
 #endif
+    neb_trace("[host][R193] 即将调用 mono_jit_init（冒烟/R160/R162 已过）");
     MonoDomain *domain = mono_jit_init("NebulaHost");
+    neb_trace("[host][R193] mono_jit_init 返回");
     if (!domain) { hlog("[host] !! mono_jit_init failed"); free(dir); return NULL; }
     g_mono_ready = 1;   // 看门狗自此起可安全 GC
     /* [R158] mono_jit_init 已装自家 SIGBUS/SIGSEGV handler —— 此刻链式覆盖它，
@@ -5321,6 +5382,7 @@ static void nebula_r99b_wait_then_execute(int ticks) {
 }
 
 static void boot(void) {
+    neb_trace("[host][R193] boot() 主线程进入");
     // 【阻塞式 boot】默认主线程在这里等到 boot_thread 全部结束才返回 ——
     // 期间游戏保持占位黑屏，Unity / Innersloth / 游戏本体一律不得提前开跑。
     //
@@ -5491,6 +5553,16 @@ static void boot(void) {
 #ifdef BUILD_AS_LIB
 __attribute__((constructor))
 static void on_load(void) {
+    /* [R193] 全 dylib 第一行：裸落盘打点。早于 os_log/文件日志/boot/signal handler，
+       抓「崩在 boot 之前」这类此前完全不可见的死点。写一行 fsync 一行，SIGKILL 也留痕。 */
+    {
+        struct timeval tv0; gettimeofday(&tv0, NULL);
+        char b0[256];
+        snprintf(b0, sizeof(b0),
+            "===== R193 START pid=%d %ld.%06ld | ctor entered (dylib loaded, before boot) =====",
+            (int)getpid(), (long)tv0.tv_sec, (long)tv0.tv_usec);
+        neb_trace(b0);   /* neb_trace 内部首次 open，裸落盘 */
+    }
     // 最早能拿到的日志：系统日志 os_log，不依赖沙盒/文件，且先于 boot 建立，
     // 这样即使 boot 之前崩，也能在 idevicesyslog 里看到“ctor entered”。
     g_neb_log = os_log_create("com.nebula.host", "host");
