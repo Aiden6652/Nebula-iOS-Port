@@ -941,7 +941,7 @@ open(p,'w',encoding='utf-8').write(s)
 print("    R115 patch applied: mono_runtime_class_init_full prints [Nebula][cctor-init] image+class")
 PY
 
-echo "=== [3.9b/5] R119: icall.c RunClassConstructor -> DEFER (确定性根治 cctor JIT SIGSEGV) ==="
+echo "=== [3.9b/5] R194: icall.c RunClassConstructor -> FULL-ALLOW (全放行, 等同 PC 行为) ==="
 # 崩链(native 栈实证): FieldInfo.GetValueInternal -> class_init_full(类A) ->
 #   Helpers.RunStaticConstructor (NOS 唯一 icall 调用方) -> RunClassConstructor ->
 #     class_init_full(类B) -> JIT code(UnityFramework) -> SIGSEGV.
@@ -989,23 +989,16 @@ new = (T+"vtable = mono_class_vtable_checked (klass, error);\n"
        +T+T+"   R129 wrongly let 134 non-generic system classes run cctor -> polluted\n"
        +T+T+"   Il2CppSystem.Type metadata -> Harmony detour il2cpp_class_value_size\n"
        +T+T+"   got wild class -> SIGSEGV at seq=35. */\n"
-       +T+T+'int _r130_ns = (_r130cns && !strcmp (_r130cns, "UnityEngine.SceneManagement"));\n'
-       +T+T+'int _r130_allow = 0;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "Scene")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManager")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManagerAPIInternal")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManagerAPI")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "LoadSceneMode")) _r130_allow = 1;\n'
-       +T+T+"if (!_r130_allow) {\n"
-       +T+T+T+'fprintf (stderr, "[Nebula][r119] DEFER RunClassConstructor image=%s class=%s.%s\\n", _r119img ? _r119img->name : "?", m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "", m_class_get_name (klass) ? m_class_get_name (klass) : "?"); fflush (stderr);\n'
-       +T+T+T+"(void)vtable;\n"
-       +T+T+"} else {\n"
-       +T+T+T+"mono_runtime_class_init_full (vtable, error);\n"
-       +T+T+"}\n"
+       +T+T+"/* R194 FULL-ALLOW: 所有 cctor 放行, 等同 PC 行为.\n"
+       +T+T+"   seq=35 历史崩因是早期无 brk 代写链; 现 R163/R154/R176 代写链齐全,\n"
+       +T+T+"   且 R122/R123/R125 wrapper 已从源头修 null/野指针坏链.\n"
+       +T+T+"   R130 全 DEFER 反而造成 String class pointer missing -> NOS cctor 卡死. */\n"
+       +T+T+'fprintf (stderr, "[Nebula][r194] ALLOW RunClassConstructor image=%s class=%s.%s\\n", _r119img ? _r119img->name : "?", _r130cns ? _r130cns : "", _r130cname ? _r130cname : "?"); fflush (stderr);\n'
+       +T+T+"mono_runtime_class_init_full (vtable, error);\n"
        +T+"}\n")
 s = s.replace(old, new, 1)
 open(p,'w',encoding='utf-8').write(s)
-print("    R130 patch applied: DEFER ALL except pure-native Scene pipeline whitelist (fix R128 seq=35 regression)")
+print("    R194 patch applied: FULL-ALLOW all cctor (equals PC behavior; brk-writeback chain complete)")
 PY
 
 echo "=== [4/5] 编译 iOS arm64 mono 运行时 ==="
