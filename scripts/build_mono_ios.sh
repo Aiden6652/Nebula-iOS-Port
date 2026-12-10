@@ -935,10 +935,29 @@ new = ("mono_runtime_class_init_full (MonoVTable *vtable, MonoError *error)\n"
        +T+T+"if (!_skip) {\n"
        +T+T+T+'fprintf (stderr, "[Nebula][cctor-init] image=%s class=%s.%s\\n", _img, m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "", m_class_get_name (klass) ? m_class_get_name (klass) : "?"); fflush (stderr);\n'
        +T+T+"}\n"
+       +T+"}\n"
+       # [R197] 坏链类二次拦截：DEFER 只拦 icall.c RunClassConstructor（托管显式调用），
+       # 拦不住 JIT 内部 newobj/静态字段访问直接调本函数。R195 真机铁证：放行 String 后
+       # Il2CppSystem.Object(15次)/UnityEngine.Object(94次)/Il2CppSystem.Type(168次) cctor
+       # 反复失败重试=活锁，并拉出 Il2CppInteropDetour brk#1 坏链。这3类 cctor 只碰 metadata，
+       # 在 R193 全 DEFER 下本就不执行且 seq=160 跑满，故这里直接标记 initialized 跳过，
+       # 既堵住 JIT 内部路径又不破坏 String pointer 补齐。纯类名判断跨版本通用。
+       +T+"{\n"
+       +T+T+'const char *_r197ns = m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "";\n'
+       +T+T+'const char *_r197cn = m_class_get_name (klass) ? m_class_get_name (klass) : "";\n'
+       +T+T+"int _r197_bad = 0;\n"
+       +T+T+'if (!strcmp (_r197ns, "UnityEngine") && !strcmp (_r197cn, "Object")) _r197_bad = 1;\n'
+       +T+T+'if (!strcmp (_r197ns, "Il2CppSystem") && !strcmp (_r197cn, "Object")) _r197_bad = 1;\n'
+       +T+T+'if (!strcmp (_r197ns, "Il2CppSystem") && !strcmp (_r197cn, "Type")) _r197_bad = 1;\n'
+       +T+T+"if (_r197_bad) {\n"
+       +T+T+T+'fprintf (stderr, "[Nebula][R197] SKIP bad-chain cctor %s.%s\\n", _r197ns, _r197cn); fflush (stderr);\n'
+       +T+T+T+"vtable->initialized = TRUE;\n"
+       +T+T+T+"return TRUE;\n"
+       +T+T+"}\n"
        +T+"}\n")
 s = s.replace(old, new, 1)
 open(p,'w',encoding='utf-8').write(s)
-print("    R115 patch applied: mono_runtime_class_init_full prints [Nebula][cctor-init] image+class")
+print("    R115 patch applied: mono_runtime_class_init_full prints [Nebula][cctor-init] image+class + R197 bad-chain skip")
 PY
 
 echo "=== [3.9b/5] R119: icall.c RunClassConstructor -> DEFER (确定性根治 cctor JIT SIGSEGV) ==="
@@ -1014,7 +1033,11 @@ new = (T+"vtable = mono_class_vtable_checked (klass, error);\n"
        +'   于是这些类 cctor 永远失败重试 -> 活锁. R193 全 DEFER 从不执行它故 seq=160 跑满.\n'
        +'   String pointer missing 用 System.String/Il2CppSystem.String 放行即可修(R195 实测 0 次),\n'
        +'   不需要 Il2CppSystem.Object. 去掉断链, 其余 DEFER 不变防 R129 metadata 污染. */\n'
-       +'if (_r130cname && !strcmp (_r130cns, "Il2CppInterop.Runtime.InteropTypes") && !strcmp (_r130cname, "Il2CppObjectBase")) _r130_allow = 1;\n'
+       +'/* [R197] 去掉 R195/R196 对 Il2CppObjectBase 的放行——它是 brk#1 坏链的入口。\n'
+       +'   R196 真机：放行 String+ObjectBase 后卡在 brk#1.0 PRE（Il2CppInteropDetour 初始化），\n'
+       +'   R193 全 DEFER 从无此问题。坏链类改由 object.c R197 在 class_init_full 层拦截。\n'
+       +'   本层只放行 System.String/Il2CppSystem.String 补 NativeClassPtr（修 String pointer missing），\n'
+       +'   其余全 DEFER 防 R129 metadata 污染。 */\n'
        +T+T+"if (!_r130_allow) {\n"
        +T+T+T+'fprintf (stderr, "[Nebula][r119] DEFER RunClassConstructor image=%s class=%s.%s\\n", _r119img ? _r119img->name : "?", m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "", m_class_get_name (klass) ? m_class_get_name (klass) : "?"); fflush (stderr);\n'
        +T+T+T+"(void)vtable;\n"
