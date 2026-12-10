@@ -1024,7 +1024,7 @@ new = (T+"vtable = mono_class_vtable_checked (klass, error);\n"
        +'   R196 放行 String+ObjectBase -> brk#1 Il2CppInteropDetour 宿主崩;\n'
        +'   R197 只放行 String + object.c 拦坏链; R198 把这套做成运行时开关免重编译。\n'
        +'   栈铁证: ClassPointerStore<string>.NativeClassPtr==0 -> DataSaver/DebugTools cctor fail\n'
-       +'   -> NOS 加载卡死(动画后黑屏). 只放行 String 补 pointer, 其余 DEFER 防 metadata 污染. */\n'
+       +'   -> NOS 加载卡死(动画后黑屏). 只放行 String 补 pointer, 其余 DEFER 防 metadata 污染;\n'
        +'   铁证(HOST=f1d1e1a R195): cctor-init 打点在 object.c `if(vtable->initialized) return` 之后,\n'
        +'   同类重复必是 cctor 反复失败重试: Il2CppSystem.Object 连续 15 次 -> 紧跟\n'
        +'   UnityEngine.Object 94 次 + Il2CppSystem.Type 168 次, 卡在 Execute seq=5.\n'
