@@ -943,16 +943,20 @@ new = ("mono_runtime_class_init_full (MonoVTable *vtable, MonoError *error)\n"
        # 在 R193 全 DEFER 下本就不执行且 seq=160 跑满，故这里直接标记 initialized 跳过，
        # 既堵住 JIT 内部路径又不破坏 String pointer 补齐。纯类名判断跨版本通用。
        +T+"{\n"
-       +T+T+'const char *_r197ns = m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "";\n'
-       +T+T+'const char *_r197cn = m_class_get_name (klass) ? m_class_get_name (klass) : "";\n'
-       +T+T+"int _r197_bad = 0;\n"
-       +T+T+'if (!strcmp (_r197ns, "UnityEngine") && !strcmp (_r197cn, "Object")) _r197_bad = 1;\n'
-       +T+T+'if (!strcmp (_r197ns, "Il2CppSystem") && !strcmp (_r197cn, "Object")) _r197_bad = 1;\n'
-       +T+T+'if (!strcmp (_r197ns, "Il2CppSystem") && !strcmp (_r197cn, "Type")) _r197_bad = 1;\n'
-       +T+T+"if (_r197_bad) {\n"
+       +T+T+'const char *_r198_skip = getenv ("NEBULA_CCTOR_SKIP_BAD");\n'
+       +T+T+'int _r198_skip_on = (!_r198_skip || strcmp (_r198_skip, "0") != 0); /* 默认开 */\n'
+       +T+T+"if (_r198_skip_on) {\n"
+       +T+T+T+'const char *_r197ns = m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "";\n'
+       +T+T+T+'const char *_r197cn = m_class_get_name (klass) ? m_class_get_name (klass) : "";\n'
+       +T+T+T+"int _r197_bad = 0;\n"
+       +T+T+T+'if (!strcmp (_r197ns, "UnityEngine") && !strcmp (_r197cn, "Object")) _r197_bad = 1;\n'
+       +T+T+T+'if (!strcmp (_r197ns, "Il2CppSystem") && !strcmp (_r197cn, "Object")) _r197_bad = 1;\n'
+       +T+T+T+'if (!strcmp (_r197ns, "Il2CppSystem") && !strcmp (_r197cn, "Type")) _r197_bad = 1;\n'
+       +T+T+T+"if (_r197_bad) {\n"
        +T+T+T+'fprintf (stderr, "[Nebula][R197] SKIP bad-chain cctor %s.%s\\n", _r197ns, _r197cn); fflush (stderr);\n'
        +T+T+T+"vtable->initialized = TRUE;\n"
        +T+T+T+"return TRUE;\n"
+       +T+T+T+"}\n"
        +T+T+"}\n"
        +T+"}\n")
 s = s.replace(old, new, 1)
@@ -1015,15 +1019,12 @@ new = (T+"vtable = mono_class_vtable_checked (klass, error);\n"
        +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManagerAPIInternal")) _r130_allow = 1;\n'
        +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManagerAPI")) _r130_allow = 1;\n'
        +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "LoadSceneMode")) _r130_allow = 1;\n'
-       +'/* [R195] 精准放行 Il2CppInterop 基础类: 修 String class pointer missing 卡死.\n'
-       +'   栈铁证: Il2CppStringArray.AllocateArray -> ClassPointerStore<string>.NativeClassPtr==0\n'
-       +'   -> Nebula.DataSaver..cctor fail -> DebugTools..cctor fail -> NOS 加载卡死(动画后黑屏).\n'
-       +'   这4个类 cctor 只设 native class pointer, 不碰 MakeGenericType/get_TypeHandle 坏链(R129 seq=35 元凶).\n'
-       +'   其余继续 DEFER 防 metadata 污染. 纯类名判断, 跨版本通用. */\n'
-       +'if (_r130cname && !strcmp (_r130cname, "String")) {\n'
-       +'  if (!strcmp (_r130cns, "System") || !strcmp (_r130cns, "Il2CppSystem")) _r130_allow = 1;\n'
-       +'}\n'
-       +'/* [R196] 撤销 R195 对 Il2CppSystem.Object 的放行——真机活锁元凶。\n'
+       +'/* [R195/R196/R197] 历史踩坑记录(放行逻辑见下方 R198, 由 NEBULA_CCTOR_MODE 控制):\n'
+       +'   R195 放行 String+Object+ObjectBase -> Il2CppSystem.Object cctor 15次活锁;\n'
+       +'   R196 放行 String+ObjectBase -> brk#1 Il2CppInteropDetour 宿主崩;\n'
+       +'   R197 只放行 String + object.c 拦坏链; R198 把这套做成运行时开关免重编译。\n'
+       +'   栈铁证: ClassPointerStore<string>.NativeClassPtr==0 -> DataSaver/DebugTools cctor fail\n'
+       +'   -> NOS 加载卡死(动画后黑屏). 只放行 String 补 pointer, 其余 DEFER 防 metadata 污染. */\n'
        +'   铁证(HOST=f1d1e1a R195): cctor-init 打点在 object.c `if(vtable->initialized) return` 之后,\n'
        +'   同类重复必是 cctor 反复失败重试: Il2CppSystem.Object 连续 15 次 -> 紧跟\n'
        +'   UnityEngine.Object 94 次 + Il2CppSystem.Type 168 次, 卡在 Execute seq=5.\n'
@@ -1038,6 +1039,15 @@ new = (T+"vtable = mono_class_vtable_checked (klass, error);\n"
        +'   R193 全 DEFER 从无此问题。坏链类改由 object.c R197 在 class_init_full 层拦截。\n'
        +'   本层只放行 System.String/Il2CppSystem.String 补 NativeClassPtr（修 String pointer missing），\n'
        +'   其余全 DEFER 防 R129 metadata 污染。 */\n'
+       +'/* [R198] 运行时配置化：一个 dylib 秒切放行策略，免每晚重编译。\n'
+       +'   NEBULA_CCTOR_MODE=r193 -> 只放行 Scene 5 类 (R193 基线, 全 DEFER);\n'
+       +'   NEBULA_CCTOR_MODE=r197 (默认) -> R193 + 放行 System.String/Il2CppSystem.String 补 pointer.\n'
+       +'   读 cfg: nebula_host.cfg 里加 cctor.mode=r193 或 r197 即可, load_cfg 会 setenv. */\n'
+       +T+T+'const char *_r198_mode = getenv ("NEBULA_CCTOR_MODE");\n'
+       +T+T+'int _r198_string_allow = (!_r198_mode || strcmp (_r198_mode, "r193") != 0); /* 默认放行 String */\n'
+       +T+T+'if (_r198_string_allow && _r130cname && !strcmp (_r130cname, "String")) {\n'
+       +T+T+T+'if (!strcmp (_r130cns, "System") || !strcmp (_r130cns, "Il2CppSystem")) _r130_allow = 1;\n'
+       +T+T+"}\n"
        +T+T+"if (!_r130_allow) {\n"
        +T+T+T+'fprintf (stderr, "[Nebula][r119] DEFER RunClassConstructor image=%s class=%s.%s\\n", _r119img ? _r119img->name : "?", m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "", m_class_get_name (klass) ? m_class_get_name (klass) : "?"); fflush (stderr);\n'
        +T+T+T+"(void)vtable;\n"

@@ -531,6 +531,11 @@ static void load_cfg(const char *dir) {
         else if (!strcmp(k, "roslyn.enabled"))           CFG.roslyn_enabled = atoi(v);
         else if (!strcmp(k, "render.target_fps"))        CFG.render_target_fps = atoi(v);
         else if (!strcmp(k, "render.adaptive"))          CFG.render_adaptive = atoi(v);
+        /* [R198] cctor 策略运行时开关：一个 dylib 秒切 R193/R197，免重编译。
+           cctor.mode=r193 -> 全 DEFER; r197(默认) -> 放行 String 补 pointer。
+           cctor.skip_bad=0 -> 关闭 object.c 坏链拦截(复现 R195 活锁用于对比)。 */
+        else if (!strcmp(k, "cctor.mode"))               setenv("NEBULA_CCTOR_MODE", v, 1);
+        else if (!strcmp(k, "cctor.skip_bad"))           setenv("NEBULA_CCTOR_SKIP_BAD", v, 1);
     }
     fclose(f);
 
