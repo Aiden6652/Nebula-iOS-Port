@@ -193,13 +193,13 @@ static bool nebula_r200_make_writable(addr_t page) {
       if (f <= 5) printf("[R200] dealloc FAIL page=%p kr=%d\n", (void *)page, (int)kr);
       return false;
     }
-    vm_address_t mapped = (vm_address_t)page;
+    mach_vm_address_t mapped = (mach_vm_address_t)page;
     kr = mach_vm_map(self, &mapped, (mach_vm_size_t)PAGE_SIZE, 0, VM_FLAGS_FIXED,
-                     VM_MEMORY_MALLOC, 0, FALSE,
+                     0 /* MEMORY_OBJECT_NULL: 匿名内存 */, 0, FALSE,
                      VM_PROT_READ | VM_PROT_WRITE,
                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
                      VM_INHERIT_COPY);
-    if (kr != KERN_SUCCESS || mapped != (vm_address_t)page) {
+    if (kr != KERN_SUCCESS || mapped != (mach_vm_address_t)page) {
       unsigned long f = __atomic_add_fetch(&g_r200_fail, 1UL, __ATOMIC_RELAXED);
       if (f <= 5) printf("[R200] map FAIL page=%p kr=%d mapped=%p\n",
                          (void *)page, (int)kr, (void *)(uintptr_t)mapped);
