@@ -115,6 +115,125 @@ class R146ThreadFreeze {
 };
 #endif
 
+/* [R200 NEBULA iOS] 从内存执行 —— 签名 __TEXT 页换匿名页 --------------------------
+   R158 铁证：A11+(含 M4) 的 CS_DEBUGGED 对【代码签名 file-backed 页】只能 RW<->RX
+   翻转，vm_write 恒失败（真机累计 self=0 brk=332）；brk 代写 332 次同步握手易卡死
+   StikDebug。签名页受 TXM/APRR 保护，改它只有调试器代写一条路 —— 放弃了。
+
+   换路：Dobby 写 hook 之前，把目标页从"签名文件映射页"整页换成【匿名页】：
+     vm_read 读原字节(能读 execute-only) -> 冻结全部线程 -> vm_deallocate 原映射
+     -> mach_vm_map 匿名页到同一地址(cur=RW, max=RWX) -> 拷回原字节 -> Dobby memcpy
+     写跳板 -> 恢复 RX。
+   匿名页无代码签名覆盖：进程既然能跑 mono JIT，就有 JIT 能力，匿名 RW 可写；
+   写完恢复 RX 满足 W^X。CPU 从匿名页取指 = "从内存执行"，0 brk、0 SIGBUS。
+
+   幂等判据：签名 __TEXT 页 max_protection 无 VM_PROT_WRITE；匿名页 max 有 W。
+   - max 无 W  -> 首次接触，走整页转换；
+   - max 有 W  -> 已转换过的匿名页，若当前 cur 是 RX 只是临时提权到 RW；
+   - cur 有 W  -> 已可写，零操作直接返回。
+
+   失败一律返回 false，DobbyCodePatch 回退 R158/R159 原路径，行为与旧版一致。
+   全程只在 DobbyCodePatch 内、单页粒度、冻结窗口内完成，不预先转整段。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+static volatile unsigned long g_r200_converted = 0;
+static volatile unsigned long g_r200_readded = 0;
+static volatile unsigned long g_r200_fail = 0;
+
+static bool nebula_r200_make_writable(addr_t page) {
+  mach_port_t self = mach_task_self();
+  vm_region_submap_info_64 info;
+  mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+  mach_vm_address_t a = (mach_vm_address_t)page;
+  mach_vm_size_t sz = 0;
+  natural_t depth = 0;
+  kern_return_t kr = mach_vm_region_recurse(self, &a, &sz, &depth,
+                        (vm_region_recurse_info_t)&info, &cnt);
+  if (kr != KERN_SUCCESS || info.is_submap) {
+    if (kr != KERN_SUCCESS) {
+      unsigned long f = __atomic_add_fetch(&g_r200_fail, 1UL, __ATOMIC_RELAXED);
+      if (f <= 5) printf("[R200] region FAIL page=%p kr=%d\n", (void *)page, (int)kr);
+    }
+    return false;
+  }
+  /* 已是匿名/可写页（max 含 W） */
+  if (info.max_protection & VM_PROT_WRITE) {
+    if (info.protection & VM_PROT_WRITE) return true;  /* 当前可写，零操作 */
+    /* 已转换过的匿名页，当前是 RX —— 临时提权到 RW */
+    vm_prot_t want = (vm_prot_t)(info.max_protection | VM_PROT_READ | VM_PROT_WRITE);
+    R146ThreadFreeze freeze;
+    kr = mach_vm_protect(self, (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, want);
+    if (kr == KERN_SUCCESS) {
+      __atomic_add_fetch(&g_r200_readded, 1UL, __ATOMIC_RELAXED);
+      return true;
+    }
+    unsigned long f = __atomic_add_fetch(&g_r200_fail, 1UL, __ATOMIC_RELAXED);
+    if (f <= 5) printf("[R200] re-W FAIL page=%p kr=%d\n", (void *)page, (int)kr);
+    return false;
+  }
+  /* 签名页（max 无 W）：整页转匿名 */
+  vm_offset_t rd = 0;
+  mach_msg_type_number_t rd_n = 0;
+  kr = vm_read(self, (vm_address_t)page, (vm_size_t)PAGE_SIZE, &rd, &rd_n);
+  if (kr != KERN_SUCCESS || rd_n < (mach_msg_type_number_t)PAGE_SIZE) {
+    unsigned long f = __atomic_add_fetch(&g_r200_fail, 1UL, __ATOMIC_RELAXED);
+    if (f <= 5) printf("[R200] vm_read FAIL page=%p kr=%d n=%u\n",
+                       (void *)page, (int)kr, (unsigned)rd_n);
+    if (rd) vm_deallocate(self, rd, rd_n);
+    return false;
+  }
+  uint8_t saved[PAGE_SIZE];
+  __builtin_memcpy(saved, (const void *)rd, (size_t)PAGE_SIZE);
+  vm_deallocate(self, rd, rd_n);
+
+  {
+    R146ThreadFreeze freeze;   /* 冻结全部线程，覆盖 dealloc+map+写回窗口 */
+    kr = vm_deallocate(self, (vm_address_t)page, (vm_size_t)PAGE_SIZE);
+    if (kr != KERN_SUCCESS) {
+      unsigned long f = __atomic_add_fetch(&g_r200_fail, 1UL, __ATOMIC_RELAXED);
+      if (f <= 5) printf("[R200] dealloc FAIL page=%p kr=%d\n", (void *)page, (int)kr);
+      return false;
+    }
+    vm_address_t mapped = (vm_address_t)page;
+    kr = mach_vm_map(self, &mapped, (mach_vm_size_t)PAGE_SIZE, 0, VM_FLAGS_FIXED,
+                     VM_MEMORY_MALLOC, 0, FALSE,
+                     VM_PROT_READ | VM_PROT_WRITE,
+                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+                     VM_INHERIT_COPY);
+    if (kr != KERN_SUCCESS || mapped != (vm_address_t)page) {
+      unsigned long f = __atomic_add_fetch(&g_r200_fail, 1UL, __ATOMIC_RELAXED);
+      if (f <= 5) printf("[R200] map FAIL page=%p kr=%d mapped=%p\n",
+                         (void *)page, (int)kr, (void *)(uintptr_t)mapped);
+      return false;
+    }
+    __builtin_memcpy((void *)page, saved, (size_t)PAGE_SIZE);
+  }  /* unfreeze */
+
+  unsigned long n = __atomic_add_fetch(&g_r200_converted, 1UL, __ATOMIC_RELAXED);
+  if (n <= 10 || (n % 100 == 0))
+    printf("[R200] ANON #%lu page=%p (签名页->匿名RW, 从内存执行)\n", n, (void *)page);
+  return true;
+}
+
+/* 写完跳板后恢复 RX（W^X）：只对本次由 R200 提权到 RW 的页生效。
+   通过 max_protection 含 W 判定是匿名页；把 cur 设回 max 去掉 W。 */
+static void nebula_r200_restore_rx(addr_t page) {
+  mach_port_t self = mach_task_self();
+  vm_region_submap_info_64 info;
+  mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+  mach_vm_address_t a = (mach_vm_address_t)page;
+  mach_vm_size_t sz = 0;
+  natural_t depth = 0;
+  kern_return_t kr = mach_vm_region_recurse(self, &a, &sz, &depth,
+                        (vm_region_recurse_info_t)&info, &cnt);
+  if (kr != KERN_SUCCESS || info.is_submap) return;
+  if (!(info.max_protection & VM_PROT_WRITE)) return;  /* 非 R200 页，不动 */
+  if (!(info.protection & VM_PROT_WRITE)) return;      /* 已是 RX */
+  vm_prot_t rx = (vm_prot_t)((info.max_protection & ~VM_PROT_WRITE) | VM_PROT_EXECUTE);
+  R146ThreadFreeze freeze;
+  mach_vm_protect(self, (mach_vm_address_t)page, (mach_vm_size_t)PAGE_SIZE, false, rx);
+}
+#endif
+
 /* [R147/R148 NEBULA iOS] execute-only 页 hook 写完后 protection 丢 X 自愈。
    真机 BUILD=38af33ed：faulting PC 0x11668bafc 精确等于 XREF hook target
    t0=0x11668BAFC，SIGSEGV 取指失败；同页 5+ hook target 多次 remap/vm_protect
@@ -243,6 +362,21 @@ PUBLIC int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size) 
 
   auto self_task = mach_task_self();
   kern_return_t kr;
+
+  /* [R200 从内存执行·首选路径] ---------------------------------------------------
+     写 hook 前把签名页换成匿名页，vm_write/memcpy 直接成功，彻底不进 brk 代写。
+     开关 nebula_memexec_enabled 由 cfg memexec.enable 控制（默认开）；失败自动
+     fallthrough 到下面 R162 brk / R158 vm_write / R159 remap 原路径，0 降级。 */
+#if defined(__APPLE__) && defined(TARGET_ARCH_ARM64)
+  extern int nebula_memexec_enabled;
+  if (nebula_memexec_enabled && nebula_r200_make_writable(patch_page)) {
+    /* 页已匿名可写，Dobby 原本的 buffer 直接 memcpy 写跳板 */
+    __builtin_memcpy((void *)address, buffer, buffer_size);
+    ClearCache(address, (void *)((addr_t)address + buffer_size));
+    nebula_r200_restore_rx(patch_page);   /* 写完恢复 RX，满足 W^X */
+    return 0;
+  }
+#endif
 
   /* [R162 调试器代写·首选路径·0降级] ----------------------------------------------
      不再由 app 自己写签名页（R157/158/159 全崩）。改为：把 buffer 拷到调用方提供的

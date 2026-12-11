@@ -536,6 +536,9 @@ static void load_cfg(const char *dir) {
            cctor.skip_bad=0 -> 关闭 object.c 坏链拦截(复现 R195 活锁用于对比)。 */
         else if (!strcmp(k, "cctor.mode"))               setenv("NEBULA_CCTOR_MODE", v, 1);
         else if (!strcmp(k, "cctor.skip_bad"))           setenv("NEBULA_CCTOR_SKIP_BAD", v, 1);
+        /* [R200] memexec.enable=0 -> 关闭"从内存执行"，回退 brk 代写旧路（默认开）。
+           NEBULA_BRK=1 也可在关掉 memexec 后强制恢复 brk，便于 A/B 对比。 */
+        else if (!strcmp(k, "memexec.enable"))           setenv("NEBULA_MEMEXEC", v, 1);
     }
     fclose(f);
 
@@ -3221,6 +3224,9 @@ static void neb_r160_clear_cs_hard(void)
  *   探测它不发射任何异常/信号，跟"探测性 brk"完全不同，无崩溃风险。
  */
 #if TARGET_OS_IPHONE && defined(__APPLE__)
+/* [R200] 从内存执行：把签名 __TEXT 目标页换匿名页，vm_write 直写，0 brk 0 卡死。
+   由 cfg memexec.enable 控制，默认 1（开）。失败自动回退 brk/R158/R159 原路径。 */
+int nebula_memexec_enabled = 1;
 int nebula_brk_enabled = 0;
 
 static int neb_r162_is_attached(void)
@@ -3247,7 +3253,20 @@ static int neb_r162_is_attached(void)
 
 static void neb_r162_init_brk(void)
 {
+    /* [R200] 先读 memexec 开关：默认 1。NEBULA_MEMEXEC=0 可关，回到 brk 代写旧路。 */
+    const char *me = getenv("NEBULA_MEMEXEC");
+    nebula_memexec_enabled = (me && *me == '0') ? 0 : 1;
+    hlog(nebula_memexec_enabled
+         ? "[host][r200] ★ 从内存执行已启用（签名页换匿名页，vm_write 直写，0 brk）"
+         : "[host][r200] 从内存执行已关闭（NEBULA_MEMEXEC=0）—— 回退 brk 代写");
+
     const char *e = getenv("NEBULA_BRK");
+    /* [R200] memexec 开启时强制关 brk：两条路互斥，绝不并发 332 次握手 */
+    if (nebula_memexec_enabled) {
+        nebula_brk_enabled = 0;
+        hlog("[host][r200] brk 代写已自动关闭（memexec 优先），StikDebug 脚本不再需要代写");
+        return;
+    }
     if (e && *e == '0') {
         nebula_brk_enabled = 0;
         hlog("[host][r162] brk 代写被强制关闭（NEBULA_BRK=0）—— Dobby 走 R158/R159 原有写页路径");
