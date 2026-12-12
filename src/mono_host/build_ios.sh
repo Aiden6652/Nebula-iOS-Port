@@ -523,6 +523,31 @@ else
   echo "   [R203] ✗ 缺 dotnet，无法去 CPS 活锁，拒绝产出" >&2; exit 1
 fi
 
+# [R204] CPS`1.cctor 强制所有类型走反射设值分支（真机 BUILD=f81d952 黑屏崩根治）。
+#   真机 R203 装上后崩溃一字不差：FastMethods.cctor -> CPS<UnityEngine.Object>.NativeClassPtr(=0)
+#     -> GetIl2CppField(0) -> il2cpp_field_get_offset(野) SIGSEGV fault页0x0。
+#   R203 为何失败（IL 实证）：CPS`1.cctor 指令5 `brtrue.s` 只有 enum 走反射分支;
+#     非 enum（UnityEngine.Object）走指令6-9 直接 br 到 89，**跳过 84-88 的 GetIl2CppClass->stsfld**。
+#     原设计靠指令8 RunClassConstructor(T.cctor) 触发 T 自身 cctor 设 NativeClassPtr，
+#     但 R119/R130 全 DEFER 把 T.cctor 变 no-op -> 恒0。R203 换 pop 仍不设值 -> 还是0。
+#   修法（真修·跨版本/设备/iOS·不碰用户模组·成功路径零影响）：把指令5 `brtrue.s` -> `br.s`
+#     （同为2字节短跳转，target不变，IL不重排），所有类型都走10-88反射分支按 OriginalName
+#     /module+ns+name 调 GetIl2CppClass 设上 NativeClassPtr。此路是 R132 已验证可用（enum
+#     LoadSceneMode 的 CPS 指针就靠它）。指令6-9 变死代码保留不影响。幂等+原子写回+结构断言。
+if command -v dotnet >/dev/null 2>&1; then
+  D204_PROJ="$ROOT/../../tools/patch_cps_force_reflect/patch_cps_force_reflect.csproj"
+  IIR204="$ROOT/bepinex-core/Il2CppInterop.Runtime.dll"
+  if [ -f "$D204_PROJ" ] && [ -f "$IIR204" ]; then
+    echo "   [R204] CPS.cctor 强制反射设值（brtrue.s -> br.s，幂等）..."
+    dotnet run --project "$D204_PROJ" -c Release -- "$IIR204" || \
+      { echo "   [R204] ✗ 补丁失败，拒绝产出会崩的包" >&2; exit 1; }
+  else
+    echo "   [R204] ✗ 找不到 $D204_PROJ 或 $IIR204，拒绝产出" >&2; exit 1
+  fi
+else
+  echo "   [R204] ✗ 缺 dotnet，无法强制 CPS 反射设值，拒绝产出" >&2; exit 1
+fi
+
 # [R132] 根治 NOS 加载最后一崩 UnityAction`2.cctor -> get_TypeHandle(null) NRE。
 #   真机 R130/R131：PatchAll 跑满 seq=163 ok=160（detour 已健康），但 NOS 加载崩在
 #     SceneManager.get_sceneLoaded() -> Il2CppObjectPool.Get<UnityAction`2>
