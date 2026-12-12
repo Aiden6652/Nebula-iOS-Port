@@ -536,10 +536,6 @@ static void load_cfg(const char *dir) {
            cctor.skip_bad=0 -> 关闭 object.c 坏链拦截(复现 R195 活锁用于对比)。 */
         else if (!strcmp(k, "cctor.mode"))               setenv("NEBULA_CCTOR_MODE", v, 1);
         else if (!strcmp(k, "cctor.skip_bad"))           setenv("NEBULA_CCTOR_SKIP_BAD", v, 1);
-        /* [R201] cctor.allow_cps=1 -> 单独放行 Il2CppClassPointerStore`1.cctor,
-           修 NOS 委托注册 "Class System.Object does not inherit" fatal。
-           默认 0(不改变现状); 真机单独验证这一个点, 成了再改默认。 */
-        else if (!strcmp(k, "cctor.allow_cps"))          setenv("NEBULA_CCTOR_ALLOW_CPS", v, 1);
         /* [R200] memexec.enable=0 -> 关闭"从内存执行"，回退 brk 代写旧路（默认开）。
            NEBULA_BRK=1 也可在关掉 memexec 后强制恢复 brk，便于 A/B 对比。 */
         else if (!strcmp(k, "memexec.enable"))           setenv("NEBULA_MEMEXEC", v, 1);
