@@ -1013,12 +1013,25 @@ new = (T+"vtable = mono_class_vtable_checked (klass, error);\n"
        +T+T+"   Il2CppSystem.Type metadata -> Harmony detour il2cpp_class_value_size\n"
        +T+T+"   got wild class -> SIGSEGV at seq=35. */\n"
        +T+T+'int _r130_ns = (_r130cns && !strcmp (_r130cns, "UnityEngine.SceneManagement"));\n'
-       +T+T+'int _r130_allow = 0;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "Scene")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManager")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManagerAPIInternal")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "SceneManagerAPI")) _r130_allow = 1;\n'
-       +T+T+'if (_r130_ns && _r130cname && !strcmp (_r130cname, "LoadSceneMode")) _r130_allow = 1;\n'
+       +T+T+"/* [R205] 治本：取消 R119 全局 DEFER（假加载根源——所有 interop 类 NativeClassPtr=0）。\n"
+       +T+T+"   R119 上 DEFER 的三个前提已被 R99b 信号闸门(类型已注册)/R200 匿名页(代码页可写)\n"
+       +T+T+"   /R122-125 null 守卫 全部解决；R203/R204 给 0 指针打补丁越补越早崩(seq=8)。\n"
+       +T+T+"   现改为默认【全放行 cctor】恢复 PC 语义，让类型系统完整初始化(正常加载)。\n"
+       +T+T+"   仅对 R128/R129/R195 实证会崩的坏链类保留 DEFER 兜底(MakeGenericType/\n"
+       +T+T+"   get_TypeHandle/internal_from_handle 死链)，其余一律真执行 cctor 设指针。\n"
+       +T+T+"   NEBULA_CCTOR_MODE=r193 可切回旧全 DEFER 做 A/B 对比。 */\n"
+       +T+T+'const char *_r205_mode = getenv ("NEBULA_CCTOR_MODE");\n'
+       +T+T+'int _r205_full = (!_r205_mode || strcmp (_r205_mode, "r193") != 0); /* 默认全放行 */\n'
+       +T+T+'int _r130_allow = _r205_full; /* R205: 默认放行，不再默认 DEFER */\n'
+       +T+T+"(void)_r130_ns; /* R205: Scene 白名单已废，避免 -Werror unused */\n"
+       +T+T+'if (_r205_full && _r130cname) {\n'
+       +T+T+T+'/* 坏链黑名单：这3类放行会触发 iOS JIT 内部 class_init_full 活锁(R195 铁证)，保留 DEFER。\n'
+       +T+T+T+'   注意：绝不能 DEFER 泛型类——CPS`1(NebulaResolveImageName 配套)必须执行才能设 NativeClassPtr；\n'
+       +T+T+T+'   UnityAction`2 等泛型坏链已由 R132/R134 IL patch 单点修复，可安全放行。 */\n'
+       +T+T+T+'if (!strcmp (_r130cname, "Il2CppSystem.Type")) _r130_allow = 0;\n'
+       +T+T+T+'if (!strcmp (_r130cname, "Il2CppSystem.Object")) _r130_allow = 0;\n'
+       +T+T+T+'if (!strcmp (_r130cname, "UnityEngine.Object")) _r130_allow = 0;\n'
+       +T+T+"}\n"
        +'/* [R195/R196/R197] 历史踩坑记录(放行逻辑见下方 R198, 由 NEBULA_CCTOR_MODE 控制):\n'
        +'   R195 放行 String+Object+ObjectBase -> Il2CppSystem.Object cctor 15次活锁;\n'
        +'   R196 放行 String+ObjectBase -> brk#1 Il2CppInteropDetour 宿主崩;\n'

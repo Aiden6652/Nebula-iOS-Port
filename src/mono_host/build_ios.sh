@@ -498,54 +498,30 @@ else
   echo "   [R202] ✗ 缺 dotnet，无法加 ToString 守卫，拒绝产出" >&2; exit 1
 fi
 
-# [R203] Il2CppClassPointerStore`1.cctor 内 RunClassConstructor 去活锁（真机 BUILD=83d8afc 黑屏崩根治）。
-#   真机 R202 装上后：PatchAll 跑满、进主菜单场景，但 NebulaLoader 仍 fatal
-#     RegisterTypeInIl2Cpp(Il2CppToMonoDelegateReference) -> "Class System.Object does not inherit"，
-#     且 FastMethods.cctor 85次重试 -> ldsfld CPS<UnityEngine.Object>.NativeClassPtr(=0)
-#       -> GetIl2CppField(0) -> il2cpp_field_get_offset(野) SIGSEGV fault页0x0 -> 黑屏崩。
-#   根因（IL 实证）：CPS`1.cctor 144条指令里 8/109/133 三处 RuntimeHelpers.RunClassConstructor，
-#     R119 全 DEFER 下这些触发的实参 cctor 全失败重试 -> CPS.cctor 抛异常、被反复调用567次 ->
-#     走不到 82/88 设 NativeClassPtr -> 恒为0。R201 放行 CPS 本身没用，祸根在这3处内部调用。
-#   修法（跨版本/设备/iOS · 不碰用户模组）：把3处 call RunClassConstructor 换成 pop（栈平衡），
-#     CPS.cctor 顺利走到 82/88 纯 native 设上 NativeClassPtr，一次修 NebulaLoader fatal + FastMethods 崩。
-#     R119 本就禁止这些 cctor 执行，成功路径零影响。幂等+原子写回+数量断言(必须3处)。
+# [R205] GetIl2CppClass image 名别名解析（真机 BUILD=8855bcc 崩溃根治，替代 R203/R204）。
+#   真机日志铁证：[Error:Il2CppInterop] Assembly Il2Cppmscorlib.dll is not registered in il2cpp (x6)
+#     崩溃栈 DoorsSystemType.cctor -> GetIl2CppField(0) -> Class_GetFieldDefaultValue_Hook -> SIGSEGV x0=0。
+#   R203(CPS RunClassConstructor->pop) 与 R204(brtrue.s->br.s 强制反射) 全是给 0 指针打补丁，
+#     R204 更糟(seq=8 比 R202 进主菜单更早崩)：强制反射对未注册包装 image 仍返回 0。
+#   根因：ourImagesMap key 来自 il2cpp_image_get_name_ 真实名(mscorlib.dll)，而 interop 包装
+#     cctor 传包装名(Il2Cppmscorlib.dll) -> TryGetValue 失败 -> 返回 Zero -> NativeClassPtr=0。
+#   修法（真修复·一处覆盖所有调用点·跨版本/设备/iOS·不碰用户模组·成功路径零影响）：
+#     注入 IL2CPP.NebulaResolveImageName(string)：剥 Il2Cpp 前缀 + System.Private.CoreLib.dll->mscorlib.dll，
+#     在 GetIl2CppClass 查表前 call 一次，所有 cctor 包装名都能命中真实 image。幂等+原子写回+锚点断言。
+#   配套：dll 已回滚到 R202 基线(CPS.cctor 原生 brtrue.s + 3 RunClassConstructor)，
+#     且 D119 DEFER 已取消(改全放行 cctor)，让类型系统按 PC 语义完整初始化——这才是"正常加载"。
 if command -v dotnet >/dev/null 2>&1; then
-  D203_PROJ="$ROOT/../../tools/patch_cps_cctor/patch_cps_cctor.csproj"
-  IIR203="$ROOT/bepinex-core/Il2CppInterop.Runtime.dll"
-  if [ -f "$D203_PROJ" ] && [ -f "$IIR203" ]; then
-    echo "   [R203] CPS.cctor RunClassConstructor 去活锁（3处 -> pop，幂等）..."
-    dotnet run --project "$D203_PROJ" -c Release -- "$IIR203" || \
-      { echo "   [R203] ✗ 补丁失败，拒绝产出会崩的包" >&2; exit 1; }
+  D205_PROJ="$ROOT/../../tools/patch_il2cpp_image_alias/patch_il2cpp_image_alias.csproj"
+  IIR205="$ROOT/bepinex-core/Il2CppInterop.Runtime.dll"
+  if [ -f "$D205_PROJ" ] && [ -f "$IIR205" ]; then
+    echo "   [R205] GetIl2CppClass image 别名解析（Il2Cppmscorlib.dll -> mscorlib.dll，幂等）..."
+    dotnet run --project "$D205_PROJ" -c Release -- "$IIR205" || \
+      { echo "   [R205] ✗ 补丁失败，拒绝产出会崩的包" >&2; exit 1; }
   else
-    echo "   [R203] ✗ 找不到 $D203_PROJ 或 $IIR203，拒绝产出" >&2; exit 1
+    echo "   [R205] ✗ 找不到 $D205_PROJ 或 $IIR205，拒绝产出" >&2; exit 1
   fi
 else
-  echo "   [R203] ✗ 缺 dotnet，无法去 CPS 活锁，拒绝产出" >&2; exit 1
-fi
-
-# [R204] CPS`1.cctor 强制所有类型走反射设值分支（真机 BUILD=f81d952 黑屏崩根治）。
-#   真机 R203 装上后崩溃一字不差：FastMethods.cctor -> CPS<UnityEngine.Object>.NativeClassPtr(=0)
-#     -> GetIl2CppField(0) -> il2cpp_field_get_offset(野) SIGSEGV fault页0x0。
-#   R203 为何失败（IL 实证）：CPS`1.cctor 指令5 `brtrue.s` 只有 enum 走反射分支;
-#     非 enum（UnityEngine.Object）走指令6-9 直接 br 到 89，**跳过 84-88 的 GetIl2CppClass->stsfld**。
-#     原设计靠指令8 RunClassConstructor(T.cctor) 触发 T 自身 cctor 设 NativeClassPtr，
-#     但 R119/R130 全 DEFER 把 T.cctor 变 no-op -> 恒0。R203 换 pop 仍不设值 -> 还是0。
-#   修法（真修·跨版本/设备/iOS·不碰用户模组·成功路径零影响）：把指令5 `brtrue.s` -> `br.s`
-#     （同为2字节短跳转，target不变，IL不重排），所有类型都走10-88反射分支按 OriginalName
-#     /module+ns+name 调 GetIl2CppClass 设上 NativeClassPtr。此路是 R132 已验证可用（enum
-#     LoadSceneMode 的 CPS 指针就靠它）。指令6-9 变死代码保留不影响。幂等+原子写回+结构断言。
-if command -v dotnet >/dev/null 2>&1; then
-  D204_PROJ="$ROOT/../../tools/patch_cps_force_reflect/patch_cps_force_reflect.csproj"
-  IIR204="$ROOT/bepinex-core/Il2CppInterop.Runtime.dll"
-  if [ -f "$D204_PROJ" ] && [ -f "$IIR204" ]; then
-    echo "   [R204] CPS.cctor 强制反射设值（brtrue.s -> br.s，幂等）..."
-    dotnet run --project "$D204_PROJ" -c Release -- "$IIR204" || \
-      { echo "   [R204] ✗ 补丁失败，拒绝产出会崩的包" >&2; exit 1; }
-  else
-    echo "   [R204] ✗ 找不到 $D204_PROJ 或 $IIR204，拒绝产出" >&2; exit 1
-  fi
-else
-  echo "   [R204] ✗ 缺 dotnet，无法强制 CPS 反射设值，拒绝产出" >&2; exit 1
+  echo "   [R205] ✗ 缺 dotnet，无法注入 image 别名解析，拒绝产出" >&2; exit 1
 fi
 
 # [R132] 根治 NOS 加载最后一崩 UnityAction`2.cctor -> get_TypeHandle(null) NRE。
