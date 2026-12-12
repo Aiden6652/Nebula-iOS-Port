@@ -498,6 +498,31 @@ else
   echo "   [R202] ✗ 缺 dotnet，无法加 ToString 守卫，拒绝产出" >&2; exit 1
 fi
 
+# [R203] Il2CppClassPointerStore`1.cctor 内 RunClassConstructor 去活锁（真机 BUILD=83d8afc 黑屏崩根治）。
+#   真机 R202 装上后：PatchAll 跑满、进主菜单场景，但 NebulaLoader 仍 fatal
+#     RegisterTypeInIl2Cpp(Il2CppToMonoDelegateReference) -> "Class System.Object does not inherit"，
+#     且 FastMethods.cctor 85次重试 -> ldsfld CPS<UnityEngine.Object>.NativeClassPtr(=0)
+#       -> GetIl2CppField(0) -> il2cpp_field_get_offset(野) SIGSEGV fault页0x0 -> 黑屏崩。
+#   根因（IL 实证）：CPS`1.cctor 144条指令里 8/109/133 三处 RuntimeHelpers.RunClassConstructor，
+#     R119 全 DEFER 下这些触发的实参 cctor 全失败重试 -> CPS.cctor 抛异常、被反复调用567次 ->
+#     走不到 82/88 设 NativeClassPtr -> 恒为0。R201 放行 CPS 本身没用，祸根在这3处内部调用。
+#   修法（跨版本/设备/iOS · 不碰用户模组）：把3处 call RunClassConstructor 换成 pop（栈平衡），
+#     CPS.cctor 顺利走到 82/88 纯 native 设上 NativeClassPtr，一次修 NebulaLoader fatal + FastMethods 崩。
+#     R119 本就禁止这些 cctor 执行，成功路径零影响。幂等+原子写回+数量断言(必须3处)。
+if command -v dotnet >/dev/null 2>&1; then
+  D203_PROJ="$ROOT/../../tools/patch_cps_cctor/patch_cps_cctor.csproj"
+  IIR203="$ROOT/bepinex-core/Il2CppInterop.Runtime.dll"
+  if [ -f "$D203_PROJ" ] && [ -f "$IIR203" ]; then
+    echo "   [R203] CPS.cctor RunClassConstructor 去活锁（3处 -> pop，幂等）..."
+    dotnet run --project "$D203_PROJ" -c Release -- "$IIR203" || \
+      { echo "   [R203] ✗ 补丁失败，拒绝产出会崩的包" >&2; exit 1; }
+  else
+    echo "   [R203] ✗ 找不到 $D203_PROJ 或 $IIR203，拒绝产出" >&2; exit 1
+  fi
+else
+  echo "   [R203] ✗ 缺 dotnet，无法去 CPS 活锁，拒绝产出" >&2; exit 1
+fi
+
 # [R132] 根治 NOS 加载最后一崩 UnityAction`2.cctor -> get_TypeHandle(null) NRE。
 #   真机 R130/R131：PatchAll 跑满 seq=163 ok=160（detour 已健康），但 NOS 加载崩在
 #     SceneManager.get_sceneLoaded() -> Il2CppObjectPool.Get<UnityAction`2>
