@@ -524,6 +524,33 @@ else
   echo "   [R205] ✗ 缺 dotnet，无法注入 image 别名解析，拒绝产出" >&2; exit 1
 fi
 
+# [R206] Enum 默认值 override 恒 false（真机 BUILD=23820dc 崩溃根治）。
+#   真机 R205：not registered=0（image 映射已生效），但 cctor 全放行后崩在
+#     DoorsSystemType.cctor -> Class_GetFieldDefaultValue_Hook.Hook <0x187>/<0x5b>
+#     native mono_field_get_value_object_checked -> cctor -> ldr x8,[x0] x0=0 SIGSEGV。
+#   根因：Hook 入口 GetDefaultValueOverride(field) 命中(true) 走 enum override 分支，
+#     Wrap(field).get_Parent()->ldind.i->get_ElementClass()->ldind.i 这条托管 INativeClassStruct
+#     抽象层在 iOS/mono 反射路径下 field 结构布局不对->解引用 0 崩；未命中(false)走 Original
+#     原版 il2cpp Class::GetDefaultFieldValue（PC 成功路径，field 是 il2cpp 原生指针有效）。
+#   修法（真修复·一处覆盖·跨 AU 版本/设备/iOS·不碰用户模组·PC 行为保持）：
+#     patch EnumInjector.GetDefaultValueOverride 恒返回 false(out=0)，所有字段默认值
+#     走 Hook.Original 原版 il2cpp 逻辑——这正是 PC 正常成功路径。enum override 只是
+#     Il2CppInterop 给重映射 enum 的增强，AU 游戏 enum 用原版默认值即正确。
+#     幂等+原子写回+签名/IL 锚点断言+栈平衡。
+if command -v dotnet >/dev/null 2>&1; then
+  D206_PROJ="$ROOT/../../tools/patch_enum_default_override/patch_enum_default_override.csproj"
+  IIR206="$ROOT/bepinex-core/Il2CppInterop.Runtime.dll"
+  if [ -f "$D206_PROJ" ] && [ -f "$IIR206" ]; then
+    echo "   [R206] Enum 默认值 override 恒 false（走原版 il2cpp 默认值，幂等）..."
+    dotnet run --project "$D206_PROJ" -c Release -- "$IIR206" || \
+      { echo "   [R206] ✗ 补丁失败，拒绝产出会崩的包" >&2; exit 1; }
+  else
+    echo "   [R206] ✗ 找不到 $D206_PROJ 或 $IIR206，拒绝产出" >&2; exit 1
+  fi
+else
+  echo "   [R206] ✗ 缺 dotnet，无法 patch enum override，拒绝产出" >&2; exit 1
+fi
+
 # [R132] 根治 NOS 加载最后一崩 UnityAction`2.cctor -> get_TypeHandle(null) NRE。
 #   真机 R130/R131：PatchAll 跑满 seq=163 ok=160（detour 已健康），但 NOS 加载崩在
 #     SceneManager.get_sceneLoaded() -> Il2CppObjectPool.Get<UnityAction`2>
