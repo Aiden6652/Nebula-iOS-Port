@@ -1048,6 +1048,22 @@ new = (T+"vtable = mono_class_vtable_checked (klass, error);\n"
        +T+T+'if (_r198_string_allow && _r130cname && !strcmp (_r130cname, "String")) {\n'
        +T+T+T+'if (!strcmp (_r130cns, "System") || !strcmp (_r130cns, "Il2CppSystem")) _r130_allow = 1;\n'
        +T+T+"}\n"
+       +'/* [R201] 运行时放行 Il2CppClassPointerStore`1.cctor（修 NOS 委托注册 fatal）:\n'
+       +'   RegisterTypeInIl2Cpp(Il2CppToMonoDelegateReference) 递归基类链到顶要求\n'
+       +'   Il2CppClassPointerStore<System.Object>.NativeClassPtr != 0, 但全 DEFER 使其=0\n'
+       +'   -> "Class System.Object does not inherit ..." fatal -> NOS 加载失败进原版。\n'
+       +'   R129 把 ClassPointerStore`1 与 UnityAction`2/AsyncOperationHandle`1 一起 DEFER,\n'
+       +'   但 IL 实证前者 cctor 只有 GetIl2CppClass/GetIl2CppNestedType + stsfld(纯 native\n'
+       +'   直取, 3处 get_TypeHandle 都是 RunClassConstructor 机制非坏链), 不含\n'
+       +'   MakeGenericType/get_TypeHandle(null)/internal_from_handle 坏链——单独放行安全。\n'
+       +'   只放行这一个类; UnityAction`2 等坏链泛型继续 DEFER 防 R128/R129 detour 崩。\n'
+       +'   运行时 cfg: NEBULA_CCTOR_ALLOW_CPS=1 开(默认关, 需真机单独验证), =0 关。\n'
+       +'   跨版本/换模组通用: 按 namespace+类名匹配, 不碰任何 IL/偏移。 */\n'
+       +T+T+'const char *_r201_cps = getenv ("NEBULA_CCTOR_ALLOW_CPS");\n'
+       +T+T+'int _r201_cps_allow = (_r201_cps && !strcmp (_r201_cps, "1")); /* 默认关 */\n'
+       +T+T+'if (_r201_cps_allow && _r130cname && !strcmp (_r130cname, "Il2CppClassPointerStore`1")) {\n'
+       +T+T+T+'if (!strcmp (_r130cns, "Il2CppInterop.Runtime")) _r130_allow = 1;\n'
+       +T+T+"}\n"
        +T+T+"if (!_r130_allow) {\n"
        +T+T+T+'fprintf (stderr, "[Nebula][r119] DEFER RunClassConstructor image=%s class=%s.%s\\n", _r119img ? _r119img->name : "?", m_class_get_name_space (klass) ? m_class_get_name_space (klass) : "", m_class_get_name (klass) ? m_class_get_name (klass) : "?"); fflush (stderr);\n'
        +T+T+T+"(void)vtable;\n"
