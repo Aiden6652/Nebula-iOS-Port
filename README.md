@@ -5,7 +5,7 @@
 **Among Us iOS Mod Loader** —— 在 iOS 上跑起 Among Us 的 BepInEx / Harmony 模组运行时
 
 [![license](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
-[![iOS build](https://github.com/Aiden6652/Nebula-iOS-Port/actions/workflows/build-ios.yml/badge.svg)](https://github.com/Aiden6652/Nebula-iOS-Port/actions/workflows/build-ios.yml)
+[![iOS build](https://github.com/Aiden6652/AUI-Mod-Loader/actions/workflows/build-ios.yml/badge.svg)](https://github.com/Aiden6652/AUI-Mod-Loader/actions/workflows/build-ios.yml)
 [![platform](https://img.shields.io/badge/platform-iOS%20arm64-lightgrey.svg)](#真机验证结论)
 [![runtime](https://img.shields.io/badge/runtime-Mono%20%2B%20IL2CPP-orange.svg)](#方案选型为什么用-mono-嵌入--bepinexios)
 
