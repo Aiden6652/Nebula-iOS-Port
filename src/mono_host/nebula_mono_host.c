@@ -5240,9 +5240,16 @@ static void nebula_fix_process_name(MonoDomain *domain) {
 }
 
 static void nebula_r56_invoke_manual_execute(void) {
-    /* [R99] 分时让出统计（定义在 nebula_dobby_shim.c，同 dylib 内链接） */
+    /* [R99] 分时让出统计（定义在 nebula_dobby_shim.c，仅 iOS build_ios.sh 链入）。
+       [R201-fix] 桌面版 build.sh 不链 shim.c，extern 会 linker 报 undefined；
+       按 TARGET_OS_IPHONE 分：iOS 走 extern，桌面用本地 stub（仅日志统计，不影响功能）。 */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
     extern volatile unsigned g_r99_yield_count;
     extern volatile unsigned g_r99_yield_ms;
+#else
+    static volatile unsigned g_r99_yield_count = 0;
+    static volatile unsigned g_r99_yield_ms = 0;
+#endif
     printf("[host][r56] ===== Unity 主线程触发开始 =====\n");
     printf("[host][r84] 阶段B：开始扫 plugins 装 NOS。三刀 IL 补丁/滑动插件/CWD 修正(R82) 与 blittable 兜底(R83) 均在；崩溃真根因由 R84 在构建层修复(完整版 marshal-ilgen)\n");
     fflush(NULL);
