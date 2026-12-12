@@ -471,6 +471,33 @@ else
   echo "   [R131] ✗ 缺 dotnet，无法按名字解析 methodInfo，拒绝产出" >&2; exit 1
 fi
 
+# [R202] Il2CppSystem.Object.ToString methodInfo 可读性守卫（真机 BUILD=51d5a7d 崩点根治）。
+#   真机 R200 匿名页修好 brk 后第一次走通 PatchAll(seq=164 ok=161)，暴露下一层崩：
+#     Nebula.Patches.BlockAULoggerWarningPatch:Prefix (message.ToString())
+#       -> Il2CppSystem.Object:ToString
+#         -> il2cpp_object_get_virtual_method(obj, methodInfo=0) -> SIGSEGV, fault页=0x0。
+#   根因：Object.ToString 的 IL 读 NativeMethodInfoPtr_ToString（由 Object..cctor 填充），
+#     按 R193 全 DEFER 策略 Object.cctor 永不执行（放行它会 R195 活锁），该字段恒为 0；
+#     il2cpp_object_get_virtual_method(obj,0) native 侧解引用 methodInfo->klass -> 0 页崩。
+#   修法（参数有效性守卫·跨 AU 版本/设备/iOS 通用·成功路径零影响）：
+#     在 ldsfld methodInfo 后插 nebula_method_readable 守卫（R125 宿主导出的同款函数，
+#     nebula_guard dllmap 全局可见），methodInfo 不可读时弹栈返回安全字符串 "<il2cpp-object>"，
+#     不再调 native；有效时恒透传，行为与 PC 现场生成 interop 完全一致。
+#     只在原本必崩的异常路径安全降级，不跳过任何正常 ToString 功能。幂等+原子写回。
+if command -v dotnet >/dev/null 2>&1; then
+  D202_PROJ="$ROOT/../../tools/patch_tostring_guard/patch_tostring_guard.csproj"
+  MS202="$ROOT/prebuilt-interop/Il2Cppmscorlib.dll"
+  if [ -f "$D202_PROJ" ] && [ -f "$MS202" ]; then
+    echo "   [R202] Object.ToString methodInfo 可读性守卫（无效 -> 安全字符串，幂等）..."
+    dotnet run --project "$D202_PROJ" -c Release -- "$MS202" || \
+      { echo "   [R202] ✗ 补丁失败，拒绝产出会崩的包" >&2; exit 1; }
+  else
+    echo "   [R202] ✗ 找不到 $D202_PROJ 或 $MS202，拒绝产出" >&2; exit 1
+  fi
+else
+  echo "   [R202] ✗ 缺 dotnet，无法加 ToString 守卫，拒绝产出" >&2; exit 1
+fi
+
 # [R132] 根治 NOS 加载最后一崩 UnityAction`2.cctor -> get_TypeHandle(null) NRE。
 #   真机 R130/R131：PatchAll 跑满 seq=163 ok=160（detour 已健康），但 NOS 加载崩在
 #     SceneManager.get_sceneLoaded() -> Il2CppObjectPool.Get<UnityAction`2>
